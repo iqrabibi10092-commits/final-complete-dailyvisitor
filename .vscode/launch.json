@@ -1,0 +1,26 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "Daily Visitor (Flutter Debug)",
+      "cwd": "${workspaceFolder}/frontend_application",
+      "request": "launch",
+      "type": "dart",
+      "program": "lib/main.dart",
+      "args": [
+        "--no-pub"
+      ]
+    },
+    {
+      "name": "Daily Visitor (Flutter Profile)",
+      "cwd": "${workspaceFolder}/frontend_application",
+      "request": "launch",
+      "type": "dart",
+      "flutterMode": "profile",
+      "program": "lib/main.dart",
+      "args": [
+        "--no-pub"
+      ]
+    }
+  ]
+}

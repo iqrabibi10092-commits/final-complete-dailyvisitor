@@ -1,0 +1,572 @@
+const express = require("express");
+const { sql, poolPromise } = require("../db");
+
+const router = express.Router();
+
+// ============================================================
+// 1. GET RESIDENT SERVICE CATALOG
+// ============================================================
+// URL: GET /api/resident/catalog
+// Description: Fetches all available services and subservice options from
+// the database so the Resident can select a service category (Milkman,
+// Garbage Collector, Newspaper) and its specific item (e.g. Milk, Bags, Daily News).
+router.get("/catalog", async (req, res) => {
+    try {
+        // Step 1: Connect to the existing SQL Server pool
+        const pool = await poolPromise;
+
+        // Step 2: Query the SubService table to retrieve active subservice items
+        // We alias 'Id' as 'id' so Flutter can easily read item['id']
+        const result = await pool.request().query(`
+            SELECT
+                Id AS id,
+                name,
+                service_name,
+                unit
+            FROM SubService
+            ORDER BY
+                service_name,
+                CASE
+                    WHEN LOWER(name) = 'milk' THEN 0
+                    ELSE 1
+                END,
+                name
+        `);
+
+        // Step 3: Return the list of services in a clear JSON structure
+        return res.status(200).json({
+            success: true,
+            message: "Service catalog retrieved successfully",
+            services: result.recordset
+        });
+
+    } catch (error) {
+        // Log the error to console and return HTTP 500 status
+        console.error("Error fetching service catalog:", error.message);
+        return res.status(500).json({
+            success: false,
+            message: "Server error while fetching service catalog",
+            error: error.message
+        });
+    }
+});
+
+// ============================================================
+// Helper Function: Normalize Status Text
+// ============================================================
+// Ensures statuses like 'ACCEPTED', 'accepted', 'Pending', etc., are
+// returned in title case ('Accepted', 'Pending', 'Rejected') for consistent UI rendering.
+function normalizeStatus(status) {
+    if (!status) return "Pending";
+    const s = status.trim().toLowerCase();
+    if (s === "accepted") return "Accepted";
+    if (s === "rejected") return "Rejected";
+    if (s === "pending") return "Pending";
+    return status.charAt(0).toUpperCase() + status.slice(1).toLowerCase();
+}
+
+// ============================================================
+// 2. GET RESIDENT SERVICES
+// ============================================================
+// URL: GET /api/resident/services/:resident_id
+// URL: GET /api/resident/services (supports ?resident_id=...)
+// Description: Returns all service requests for a resident, including main service
+// categories, subservice item details, assigned provider details, schedules, pricing,
+// and visit status tracking. Groups extra service requests under their parent subscription
+// and separates pending, accepted, and rejected requests.
+const getResidentServicesHandler = async (req, res) => {
+    try {
+        // Step 1: Connect to the existing SQL Server pool
+        const pool = await poolPromise;
+
+        // Step 2: Get resident_id from route parameters or query parameters
+        const rawResidentId = req.params.resident_id || req.query.resident_id;
+        const residentId = rawResidentId ? parseInt(rawResidentId, 10) : null;
+
+        // Step 3: Build parameterized SQL query using the existing mssql pool
+        const request = pool.request();
+        let querySql = `
+            SELECT
+                sr.request_id,
+                sr.resident_id,
+                sr.provider_id,
+                sr.sub_service_id,
+                sr.start_date,
+                sr.selected_days,
+                CONVERT(varchar(5), sr.from_time, 108) AS from_time,
+                CONVERT(varchar(5), sr.to_time, 108) AS to_time,
+                sr.status,
+                sr.created_at,
+                sr.service_price,
+                sr.price_unit,
+
+                -- SubService details
+                s.name AS subservice_name,
+                s.service_name AS service_name,
+                s.unit AS subservice_unit,
+
+                -- Provider details
+                sp.user_id AS provider_user_id,
+                sp.unit_price AS provider_unit_price,
+                u_prov.user_name AS provider_name,
+                u_prov.contact_no AS provider_contact
+
+            FROM ServiceRequests sr
+            LEFT JOIN SubService s 
+                ON sr.sub_service_id = s.Id
+            LEFT JOIN ServiceProviders sp 
+                ON sr.provider_id = sp.provider_id
+            LEFT JOIN Users u_prov 
+                ON sp.user_id = u_prov.user_id
+        `;
+
+        // If residentId was provided, filter by resident_id parameter
+        if (residentId && !isNaN(residentId)) {
+            request.input("resident_id", sql.Int, residentId);
+            querySql += ` WHERE sr.resident_id = @resident_id `;
+        }
+
+        querySql += ` ORDER BY sr.created_at ASC `;
+
+        const result = await request.query(querySql);
+        const rows = result.recordset;
+
+        // Maps and lists to organize parent services and extra requests
+        const parentMap = new Map();
+        const parentServices = [];
+        const extraRequestsList = [];
+
+        // Step 4: Parse each service request row
+        for (const row of rows) {
+            let parsedDays = null;
+            let requestKind = "Regular";
+            let serviceType = "Regular";
+            let repeatType = "Weekly";
+            let scheduleList = [];
+            let extraDetails = "";
+            let parentRequestId = null;
+            let selectedDates = [];
+            let cancelledDates = [];
+            let visitStatuses = {};
+
+            // Parse selected_days JSON if present
+            try {
+                if (row.selected_days && (row.selected_days.startsWith("{") || row.selected_days.startsWith("["))) {
+                    parsedDays = JSON.parse(row.selected_days);
+                }
+            } catch (e) {
+                parsedDays = null;
+            }
+
+            if (parsedDays && typeof parsedDays === "object") {
+                requestKind = parsedDays.request_kind || "Regular";
+                serviceType = parsedDays.service_type || "Regular";
+                repeatType = parsedDays.repeat_type || "Weekly";
+                extraDetails = parsedDays.extra_details || "";
+                parentRequestId = parsedDays.parent_request_id || null;
+                selectedDates = parsedDays.selected_dates || [];
+                cancelledDates = parsedDays.cancelled_dates || [];
+                visitStatuses = parsedDays.visit_statuses || {};
+
+                if (Array.isArray(parsedDays.days)) {
+                    scheduleList = parsedDays.days;
+                } else if (Array.isArray(parsedDays)) {
+                    scheduleList = parsedDays;
+                }
+            } else if (typeof row.selected_days === "string" && row.selected_days.trim()) {
+                // If it's a comma-separated list like "Monday,Wednesday,Friday"
+                const daysArray = row.selected_days.split(",").map(d => d.trim()).filter(Boolean);
+                scheduleList = daysArray.map(dayTitle => ({
+                    day_title: dayTitle,
+                    shifts: [
+                        {
+                            title: "General",
+                            from_time: row.from_time || "06:00",
+                            to_time: row.to_time || "10:00"
+                        }
+                    ],
+                    quantity: ""
+                }));
+            }
+
+            // Convert visit_statuses into an array of visit status objects
+            const visitsList = [];
+            if (visitStatuses && typeof visitStatuses === "object") {
+                for (const [dateStr, vInfo] of Object.entries(visitStatuses)) {
+                    visitsList.push({
+                        service_date: dateStr,
+                        status: normalizeStatus(vInfo.status || "Pending"),
+                        unable_reason: vInfo.reason || "",
+                        alternative_provider_id: vInfo.alternative_provider_id || "",
+                        proposed_alternative_provider_name: vInfo.proposed_alternative_provider_name || "",
+                        actual_provider_id: vInfo.actual_provider_id || ""
+                    });
+                }
+            }
+
+            const normalizedStatus = normalizeStatus(row.status);
+
+            // Separate child extra requests from parent regular services
+            if (requestKind === "Extra" && parentRequestId) {
+                extraRequestsList.push({
+                    request_id: row.request_id,
+                    parent_request_id: parentRequestId,
+                    status: normalizedStatus,
+                    extra_details: extraDetails,
+                    selected_dates: selectedDates,
+                    cancelled_dates: cancelledDates,
+                    visits: visitsList
+                });
+            } else {
+                const serviceItem = {
+                    request_id: row.request_id,
+                    resident_id: row.resident_id,
+                    provider_id: row.provider_id,
+                    provider_user_id: row.provider_user_id,
+                    provider_name: row.provider_name || "Provider",
+                    provider_contact: row.provider_contact || "",
+                    subservice_id: row.sub_service_id,
+                    subservice_name: row.subservice_name || "",
+                    service_name: row.service_name || "",
+                    unit: row.subservice_unit || "",
+                    request_kind: requestKind,
+                    service_type: serviceType,
+                    repeat_type: repeatType,
+                    status: normalizedStatus,
+                    start_date: row.start_date,
+                    from_time: row.from_time,
+                    to_time: row.to_time,
+                    service_price: row.service_price !== null ? row.service_price : (row.provider_unit_price || 0),
+                    price_unit: row.price_unit || row.subservice_unit || "unit",
+                    schedule_json: JSON.stringify(scheduleList),
+                    schedule: scheduleList,
+                    visits: visitsList,
+                    extra_requests: []
+                };
+
+                parentMap.set(row.request_id, serviceItem);
+                parentServices.push(serviceItem);
+            }
+        }
+
+        // Attach extra requests to their respective parent subscriptions
+        for (const extra of extraRequestsList) {
+            if (parentMap.has(extra.parent_request_id)) {
+                parentMap.get(extra.parent_request_id).extra_requests.push(extra);
+            } else {
+                // If parent is not in this result, keep it as a standalone request
+                parentServices.push({
+                    request_id: extra.request_id,
+                    request_kind: "Extra",
+                    status: extra.status,
+                    extra_details: extra.extra_details,
+                    selected_dates: extra.selected_dates,
+                    cancelled_dates: extra.cancelled_dates,
+                    visits: extra.visits,
+                    extra_requests: []
+                });
+            }
+        }
+
+        // Separate parent services by status
+        const acceptedServices = parentServices.filter(s => s.status === "Accepted");
+        const pendingServices = parentServices.filter(s => s.status === "Pending");
+        const rejectedServices = parentServices.filter(s => s.status === "Rejected");
+
+        // Step 5: Send JSON response
+        return res.status(200).json({
+            success: true,
+            message: "Resident services retrieved successfully",
+            services: parentServices,
+            accepted: acceptedServices,
+            pending: pendingServices,
+            rejected: rejectedServices
+        });
+
+    } catch (error) {
+        console.error("Error fetching resident services:", error.message);
+        return res.status(500).json({
+            success: false,
+            message: "Server error while fetching resident services",
+            error: error.message
+        });
+    }
+};
+
+// Register GET /services and GET /services/:resident_id
+router.get("/services", getResidentServicesHandler);
+router.get("/services/:resident_id", getResidentServicesHandler);
+
+// ============================================================
+// Helper Function: Calculate Distance in Kilometers (Haversine)
+// ============================================================
+// Calculates straight-line geographic distance between two coordinates in km.
+// If coordinates are missing, returns 0.0 as safe fallback.
+function calculateDistanceKm(lat1, lon1, lat2, lon2) {
+    if (lat1 == null || lon1 == null || lat2 == null || lon2 == null) {
+        return 0.0;
+    }
+    const nLat1 = parseFloat(lat1);
+    const nLon1 = parseFloat(lon1);
+    const nLat2 = parseFloat(lat2);
+    const nLon2 = parseFloat(lon2);
+    if (isNaN(nLat1) || isNaN(nLon1) || isNaN(nLat2) || isNaN(nLon2)) {
+        return 0.0;
+    }
+    const toRad = (value) => (value * Math.PI) / 180;
+    const earthRadiusKm = 6371;
+    const dLat = toRad(nLat2 - nLat1);
+    const dLon = toRad(nLon2 - nLon1);
+    const a =
+        Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+        Math.cos(toRad(nLat1)) * Math.cos(toRad(nLat2)) *
+        Math.sin(dLon / 2) * Math.sin(dLon / 2);
+    const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+    return parseFloat((earthRadiusKm * c).toFixed(1));
+}
+
+// ============================================================
+// 3. SEARCH PROVIDERS
+// ============================================================
+// URL: POST /api/resident/providers/search
+// Description: Searches for active service providers offering the requested subservice.
+// Validates service and subservice against database, checks optional requested days/shifts,
+// computes geographic distance using resident and provider addresses, and returns
+// provider profiles, unit prices, service radius, and available shift schedules.
+const searchResidentProvidersHandler = async (req, res) => {
+    try {
+        // Step 1: Extract request fields sent by resident_search_providers.dart
+        const { resident_id, subservice_id, service_name, schedule } = req.body;
+
+        // Step 2: Validate subservice_id
+        const subserviceIdNum = parseInt(subservice_id, 10);
+        if (!subserviceIdNum || isNaN(subserviceIdNum)) {
+            return res.status(400).json({
+                success: false,
+                message: "A valid subservice_id is required for provider search."
+            });
+        }
+
+        // Step 3: Connect to existing SQL Server connection pool
+        const pool = await poolPromise;
+
+        // Step 4: Verify the subservice exists in the SubService table
+        const subserviceCheck = await pool.request()
+            .input("subservice_id", sql.Int, subserviceIdNum)
+            .query(`
+                SELECT
+                    Id AS id,
+                    name,
+                    service_name,
+                    unit
+                FROM SubService
+                WHERE Id = @subservice_id
+            `);
+
+        if (subserviceCheck.recordset.length === 0) {
+            return res.status(404).json({
+                success: false,
+                message: "Subservice does not exist."
+            });
+        }
+
+        const subserviceRecord = subserviceCheck.recordset[0];
+
+        // Step 5: If service_name was supplied in request body, validate against subservice category
+        if (service_name && typeof service_name === "string" && service_name.trim().length > 0) {
+            if (subserviceRecord.service_name.trim().toLowerCase() !== service_name.trim().toLowerCase()) {
+                return res.status(400).json({
+                    success: false,
+                    message: `Invalid combination: '${subserviceRecord.name}' belongs to '${subserviceRecord.service_name}', not '${service_name}'.`
+                });
+            }
+        }
+
+        // Step 6: Retrieve resident's saved location coordinates (if resident_id is provided)
+        let residentLat = null;
+        let residentLon = null;
+        if (resident_id) {
+            const residentAddrResult = await pool.request()
+                .input("resident_id", sql.Int, parseInt(resident_id, 10))
+                .query(`
+                    SELECT TOP 1
+                        latitude,
+                        longitude
+                    FROM Addresses
+                    WHERE user_id = @resident_id
+                    ORDER BY address_id DESC
+                `);
+
+            if (residentAddrResult.recordset.length > 0) {
+                residentLat = residentAddrResult.recordset[0].latitude;
+                residentLon = residentAddrResult.recordset[0].longitude;
+            }
+        }
+
+        // Step 7: Query providers registered for this subservice with shifts & addresses
+        const providersResult = await pool.request()
+            .input("subservice_id", sql.Int, subserviceIdNum)
+            .query(`
+                SELECT
+                    sp.provider_id,
+                    sp.user_id,
+                    sp.subservice_id,
+                    sp.service_radius_km,
+                    sp.unit_price,
+
+                    s.name AS subservice_name,
+                    s.service_name,
+                    s.unit,
+
+                    u.user_name AS provider_name,
+                    u.contact_no AS provider_contact,
+
+                    a_prov.latitude AS provider_lat,
+                    a_prov.longitude AS provider_lon,
+
+                    spd.detail_id,
+                    spd.day_title,
+                    spd.shift_id,
+
+                    ps.title AS shift_title,
+                    CONVERT(varchar(5), ps.from_time, 108) AS from_time,
+                    CONVERT(varchar(5), ps.to_time, 108) AS to_time
+
+                FROM ServiceProviders sp
+
+                INNER JOIN SubService s
+                    ON sp.subservice_id = s.Id
+
+                INNER JOIN Users u
+                    ON sp.user_id = u.user_id
+
+                LEFT JOIN Addresses a_prov
+                    ON sp.user_id = a_prov.user_id
+
+                LEFT JOIN ServiceProviderDetail spd
+                    ON sp.provider_id = spd.provider_id
+
+                LEFT JOIN ProviderShift ps
+                    ON spd.shift_id = ps.shift_id
+                    AND ps.provider_id = sp.user_id
+
+                WHERE sp.subservice_id = @subservice_id
+                  AND u.role = 'PROVIDER'
+                  AND sp.is_active = 1
+
+                ORDER BY
+                    sp.provider_id,
+                    spd.day_title,
+                    spd.shift_id
+            `);
+
+        const rows = providersResult.recordset;
+
+        // If no providers are registered for this subservice, return 200 with empty list
+        if (rows.length === 0) {
+            return res.status(200).json({
+                success: true,
+                message: "No providers found for this service.",
+                providers: []
+            });
+        }
+
+        // Step 8: Group multiple shift rows by provider_id
+        const providerMap = new Map();
+
+        for (const row of rows) {
+            const providerId = row.provider_id;
+
+            if (!providerMap.has(providerId)) {
+                // Calculate geographic distance in km
+                const distanceKm = calculateDistanceKm(
+                    residentLat,
+                    residentLon,
+                    row.provider_lat,
+                    row.provider_lon
+                );
+
+                providerMap.set(providerId, {
+                    provider_id: row.provider_id,
+                    user_id: row.user_id,
+                    provider_name: row.provider_name || "Provider",
+                    provider_contact: row.provider_contact || "",
+                    service_name: row.service_name || subserviceRecord.service_name,
+                    subservice_name: row.subservice_name || subserviceRecord.name,
+                    unit_price: row.unit_price != null ? row.unit_price : 0,
+                    service_radius_km: row.service_radius_km != null ? row.service_radius_km : 10,
+                    unit: row.unit || subserviceRecord.unit || "unit",
+                    distance_km: distanceKm,
+                    schedule: []
+                });
+            }
+
+            // Append shift schedule entry if available
+            if (row.day_title && row.shift_title) {
+                const currentProvider = providerMap.get(providerId);
+                // Avoid duplicate shift entries
+                const alreadyExists = currentProvider.schedule.some(
+                    (s) =>
+                        s.day_title === row.day_title &&
+                        s.shift_title === row.shift_title &&
+                        s.from_time === (row.from_time || "06:00") &&
+                        s.to_time === (row.to_time || "10:00")
+                );
+
+                if (!alreadyExists) {
+                    currentProvider.schedule.push({
+                        day_title: row.day_title,
+                        shift_title: row.shift_title,
+                        from_time: row.from_time || "06:00",
+                        to_time: row.to_time || "10:00"
+                    });
+                }
+            }
+        }
+
+        let providerList = Array.from(providerMap.values());
+
+        // Step 9: Apply requested schedule availability filtering if requested
+        if (Array.isArray(schedule) && schedule.length > 0) {
+            const requestedDays = schedule
+                .map((item) => (item && item.day_title ? item.day_title.trim().toLowerCase() : null))
+                .filter(Boolean);
+
+            if (requestedDays.length > 0) {
+                // Providers with open schedules (no configured shift restrictions) match all days.
+                // Providers with configured shifts must support at least one of the requested days.
+                providerList = providerList.filter((provider) => {
+                    if (provider.schedule.length === 0) {
+                        return true; // Open availability
+                    }
+                    return provider.schedule.some((s) =>
+                        requestedDays.includes(s.day_title.trim().toLowerCase())
+                    );
+                });
+            }
+        }
+
+        // Step 10: Sort by distance (nearest first)
+        providerList.sort((a, b) => a.distance_km - b.distance_km);
+
+        // Step 11: Return matching providers matching Flutter's expectations
+        return res.status(200).json({
+            success: true,
+            message: "Matching providers retrieved successfully",
+            providers: providerList
+        });
+
+    } catch (error) {
+        console.error("Error searching providers:", error.message);
+        return res.status(500).json({
+            success: false,
+            message: "Server error while searching providers",
+            error: error.message
+        });
+    }
+};
+
+// Register POST /providers/search
+router.post("/providers/search", searchResidentProvidersHandler);
+
+module.exports = router;

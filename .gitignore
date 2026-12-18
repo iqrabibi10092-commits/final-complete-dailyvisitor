@@ -1,0 +1,35 @@
+# frontend_application/assets/map/punjab_pakistan.mbtiles
+# node_modules/
+# backend/node_modules/
+# frontend_application/.dart_tool/
+# frontend_application/build/
+
+
+# database_viewer/daily_visitor.db*
+# frontend_application/database_viewer/daily_visitor.db*
+
+
+
+# Environment variables and secrets
+.env
+.env.*
+!.env.example
+/backend/.env
+
+# Node dependencies
+node_modules/
+backend/node_modules/
+
+# Flutter generated files
+frontend_application/.dart_tool/
+frontend_application/build/
+
+# Large map file
+frontend_application/assets/map/punjab_pakistan.mbtiles
+
+# SQLite temporary database files
+database_viewer/daily_visitor.db*
+frontend_application/database_viewer/daily_visitor.db*
+
+# SQLite database files
+frontend_application/database_viewer/*.db*

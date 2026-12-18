@@ -1,0 +1,35 @@
+name: frontend_application
+description: "A new Flutter project."
+publish_to: 'none'
+version: 0.1.0+1
+
+environment:
+  sdk: ^3.13.3
+
+dependencies:
+  flutter:
+    sdk: flutter
+  flutter_map: ^8.3.2
+  geolocator: ^14.1.2
+  google_maps_flutter: ^2.19.0
+  http: ^1.2.0
+  image_picker: ^1.2.3
+  latlong2: ^0.10.1
+  mbtiles: 0.5.1
+  path: 1.9.1
+  path_provider: 2.1.5
+  sqlite3: ^3.5.2
+  vector_map_tiles: 9.0.0-beta.13
+  vector_map_tiles_mbtiles: 1.2.2
+  vector_tile_renderer: 6.1.0
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^6.0.0
+
+flutter:
+  uses-material-design: true
+  # Missing from recovered GitHub repo (likely excluded due to size); uncomment when punjab_pakistan.mbtiles is restored:
+  # assets:
+  #   - assets/map/punjab_pakistan.mbtiles

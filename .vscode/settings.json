@@ -1,0 +1,38 @@
+{
+  "sqlite.sqlite3": "C:\\Users\\IQRA\\AppData\\Local\\Android\\Sdk\\platform-tools\\sqlite3.exe",
+  "sqlite.recordsPerPage": 100,
+  "sqlite.logLevel": "INFO",
+  "sqlite.setupDatabaseCommands": {
+    "default": [
+      "PRAGMA foreign_keys = ON;"
+    ]
+  },
+  "files.associations": {
+    "*.sql": "sql"
+  },
+  "dart.flutterRunAdditionalArgs": [
+    "--no-pub"
+  ],
+  "dart.flutterTestAdditionalArgs": [
+    "--no-pub"
+  ],
+  "files.exclude": {
+    "backend": true,
+    "**/node_modules": true,
+    "frontend_application/test": true,
+    "frontend_application/integration_test": true,
+    "**/*_test.dart": true,
+    "**/*.test.js": true,
+    "frontend_application/database_viewer/*.db": true,
+    "frontend_application/database_viewer/*.db-shm": true,
+    "frontend_application/database_viewer/*.db-wal": true
+  },
+  "search.exclude": {
+    "backend": true,
+    "**/node_modules": true,
+    "frontend_application/test": true,
+    "frontend_application/integration_test": true,
+    "**/*_test.dart": true,
+    "**/*.test.js": true
+  }
+}
