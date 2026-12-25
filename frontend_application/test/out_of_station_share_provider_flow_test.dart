@@ -505,4 +505,105 @@ void main() {
       expect(find.text('View Delivery Details'), findsOneWidget);
     });
   });
+
+  group('Shared delivery attendance status interpretation', () {
+    late Database db;
+    final router = LocalBackendRouter.instance;
+
+    setUp(() {
+      db = LocalDatabaseManager.instance.openInMemory();
+      db.execute(
+        "INSERT INTO Users (user_id, user_name, user_email, user_password, role) VALUES "
+        "(1, 'Tariq Provider', 'p1@test.local', 'pass', 'PROVIDER'),"
+        "(2, 'Nadia Resident', 'r1@test.local', 'pass', 'RESIDENT'),"
+        "(3, 'Hina Neighbour', 'r2@test.local', 'pass', 'RESIDENT');",
+      );
+      db.execute(
+        "INSERT INTO ServiceProviders (provider_id, user_id, subservice_id, service_radius_km, unit_price, is_active) VALUES (11, 1, 1, 15, 220, 1);",
+      );
+      db.execute(
+        "INSERT INTO Addresses (address_id, user_id, title, area, city, latitude, longitude) VALUES "
+        "(2, 2, 'H1', 'A1', 'Rwp', 33.62, 73.07),"
+        "(3, 3, 'H2', 'A2', 'Rwp', 33.59, 73.09);",
+      );
+      db.execute(
+        "INSERT INTO ResidentFriendRequests (requester_user_id, recipient_user_id, status) VALUES (2, 3, 'Accepted');",
+      );
+      db.execute(
+        "INSERT INTO ServiceRequests (request_id, resident_id, provider_id, sub_service_id, status, start_date, selected_days, created_at) VALUES "
+        "(10, 2, 11, 1, 'Accepted', '2026-12-01', ?, '2026-12-01T08:00:00Z');",
+        [jsonEncode({'days': [{'day_title': 'Monday'}]})],
+      );
+    });
+
+    tearDown(() => LocalDatabaseManager.instance.close());
+
+    test('distinguishes non-completed attendance vs Awaiting Resident vs Confirmed vs Disputed', () async {
+      final share = await router.dispatchWithDb(db, 'POST', '/api/friends/share-service', body: {
+        'service_request_id': 10,
+        'owner_user_id': 2,
+        'friend_user_id': 3,
+        'service_date': '2026-12-21',
+        'selected_dates': ['2026-12-21'],
+      });
+      await router.dispatchWithDb(db, 'POST', '/api/friends/respond-service', body: {
+        'arrangement_id': share.body['arrangement_id'],
+        'action': 'accept',
+      });
+
+      // 1. Fresh accepted shared delivery is Pending (NOT Completed)
+      final vFresh = await router.dispatchWithDb(
+        db,
+        'GET',
+        '/api/visits/provider/1',
+        queryParameters: {'date': '2026-12-21'},
+      );
+      expect((vFresh.body['visits'] as List).first['status'], 'Pending');
+      expect((vFresh.body['visits'] as List).first['is_completed'], isFalse);
+
+      // 2. Non-completed attendance row (e.g. 'Scheduled') must NOT mark visit Completed
+      db.execute(
+        "INSERT INTO DeliveryAttendances (attendance_id, request_id, resident_id, provider_user_id, service_name, delivery_date, attendance_status, billable_quantity, unit_price, price_unit, created_at, updated_at) VALUES "
+        "(1, 10, 2, 1, 'Milk', '2026-12-21', 'Scheduled', 1.0, 220.0, 'liter', '2026-12-21T06:00:00Z', '2026-12-21T06:00:00Z');",
+      );
+      final vSched = await router.dispatchWithDb(
+        db,
+        'GET',
+        '/api/visits/provider/1',
+        queryParameters: {'date': '2026-12-21'},
+      );
+      expect((vSched.body['visits'] as List).first['status'], 'Pending');
+      expect((vSched.body['visits'] as List).first['is_completed'], isFalse);
+
+      // 3. 'Awaiting Resident' must display as 'Awaiting Resident' with is_completed = true (no re-starting)
+      db.execute("UPDATE DeliveryAttendances SET attendance_status = 'Awaiting Resident' WHERE attendance_id = 1;");
+      final vAwait = await router.dispatchWithDb(
+        db,
+        'GET',
+        '/api/visits/provider/1',
+        queryParameters: {'date': '2026-12-21'},
+      );
+      expect((vAwait.body['visits'] as List).first['status'], 'Awaiting Resident');
+      expect((vAwait.body['visits'] as List).first['is_completed'], isTrue);
+
+      // 4. 'Confirmed' -> 'Completed', 'Disputed' -> 'Disputed'
+      db.execute("UPDATE DeliveryAttendances SET attendance_status = 'Confirmed' WHERE attendance_id = 1;");
+      final vConf = await router.dispatchWithDb(
+        db,
+        'GET',
+        '/api/visits/provider/1',
+        queryParameters: {'date': '2026-12-21'},
+      );
+      expect((vConf.body['visits'] as List).first['status'], 'Completed');
+
+      db.execute("UPDATE DeliveryAttendances SET attendance_status = 'Disputed' WHERE attendance_id = 1;");
+      final vDisp = await router.dispatchWithDb(
+        db,
+        'GET',
+        '/api/visits/provider/1',
+        queryParameters: {'date': '2026-12-21'},
+      );
+      expect((vDisp.body['visits'] as List).first['status'], 'Disputed');
+    });
+  });
 }

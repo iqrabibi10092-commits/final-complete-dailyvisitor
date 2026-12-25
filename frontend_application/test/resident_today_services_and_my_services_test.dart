@@ -174,7 +174,7 @@ void main() {
       expect(find.text("Today's Services"), findsOneWidget);
       expect(find.text('View All'), findsOneWidget);
       expect(find.text('No services scheduled for today'), findsOneWidget);
-      expect(find.text('0 Scheduled'), findsOneWidget);
+      expect(find.text('0 Deliveries'), findsOneWidget);
     });
 
     testWidgets("Dashboard shows active service scheduled for today and hides pending service",
@@ -243,7 +243,7 @@ void main() {
       // Cow Milk must appear
       expect(find.text('Cow Milk'), findsOneWidget);
       expect(find.text('Provider: Ali Khan'), findsOneWidget);
-      expect(find.text('1 Scheduled'), findsOneWidget);
+      expect(find.text('1 Delivery'), findsOneWidget);
       // Pending Garbage Collector must NOT appear
       expect(find.text('Daily Trash'), findsNothing);
 

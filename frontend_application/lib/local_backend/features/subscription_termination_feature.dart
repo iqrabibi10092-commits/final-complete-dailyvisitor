@@ -1,4 +1,4 @@
-﻿import 'dart:convert';
+import 'dart:convert';
 
 import 'package:sqlite3/sqlite3.dart';
 
@@ -22,6 +22,14 @@ class SubscriptionTerminationHandler {
     final cleanReason = (body['reason'] ?? '').toString().trim();
     final rawComment = body['comment'] != null ? body['comment'].toString().trim() : '';
     final cleanComment = rawComment.isNotEmpty ? rawComment : null;
+    final rawIsPublic = body['is_public'];
+    final isPublicInt = (rawIsPublic == false ||
+            rawIsPublic == 0 ||
+            rawIsPublic?.toString().trim().toLowerCase() == 'false' ||
+            rawIsPublic?.toString().trim() == '0' ||
+            rawIsPublic?.toString().trim().toLowerCase() == 'private')
+        ? 0
+        : 1;
 
     if (requestId <= 0) {
       return const LocalResponse(400, {
@@ -154,9 +162,9 @@ class SubscriptionTerminationHandler {
           '''
           INSERT INTO SubscriptionTerminationRequests (
             request_id, initiator_user_id, initiator_role,
-            recipient_user_id, recipient_role, reason, comment,
+            recipient_user_id, recipient_role, reason, comment, is_public,
             status, paused_from_date, created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, 'Pending', ?, ?)
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'Pending', ?, ?)
           RETURNING *;
           ''',
           [
@@ -167,6 +175,7 @@ class SubscriptionTerminationHandler {
             recipientRole,
             cleanReason,
             cleanComment,
+            isPublicInt,
             pausedFromDate,
             nowIso,
           ],
@@ -321,6 +330,24 @@ class SubscriptionTerminationHandler {
       final todayStr = AppClockHelper.getAppTodayDateString(txDb);
       final nowIso = DateTime.now().toUtc().toIso8601String();
 
+      final parsed = JsonScheduleHelper.parseSelectedDaysSafe(termRow['selected_days']);
+      final existingLc = parsed['subscription_lifecycle'] is Map
+          ? Map<String, dynamic>.from(parsed['subscription_lifecycle'] as Map)
+          : <String, dynamic>{};
+      final existingSrStatus =
+          (termRow['request_status'] ?? '').toString().trim().toUpperCase();
+      if (existingSrStatus == 'TERMINATED' ||
+          existingSrStatus == 'CANCELLED' ||
+          existingSrStatus == 'CANCELED' ||
+          existingSrStatus == 'REJECTED' ||
+          (existingLc['state'] ?? '').toString() == 'Ended') {
+        return const LocalResponse(409, {
+          'success': false,
+          'message':
+              'This subscription has already ended and cannot be altered by an older termination request.',
+        });
+      }
+
       txDb.execute(
         '''
         UPDATE SubscriptionTerminationRequests
@@ -329,11 +356,6 @@ class SubscriptionTerminationHandler {
         ''',
         [newTermStatus, nowIso, currentUserId, terminationId],
       );
-
-      final parsed = JsonScheduleHelper.parseSelectedDaysSafe(termRow['selected_days']);
-      final existingLc = parsed['subscription_lifecycle'] is Map
-          ? Map<String, dynamic>.from(parsed['subscription_lifecycle'] as Map)
-          : <String, dynamic>{};
 
       if (isApprove) {
         parsed['subscription_lifecycle'] = {

@@ -1,10 +1,12 @@
 import 'package:flutter/material.dart';
 
 import 'package:frontend_application/models/service_model.dart';
+import 'package:frontend_application/services/ad_feature_config.dart';
 import 'package:frontend_application/services/api_service.dart';
 import 'package:frontend_application/services/global.dart';
 
 import '../../models/provider_service_settings_model.dart';
+import 'advertisement_payment_screen.dart';
 
 typedef ProviderServiceApiGet = Future<dynamic> Function(String endpoint);
 typedef ProviderServiceApiWrite = Future<dynamic> Function(
@@ -94,6 +96,8 @@ class _AddNewServiceState extends State<AddNewService> {
   bool isLoading = true;
   String? serviceLoadError;
   String? shiftLoadError;
+  Map<String, dynamic>? _latestAdRequest;
+  bool _isLoadingAdStatus = false;
 
   static const Map<String, String> _canonicalDayNames = {
     "monday": "Monday",
@@ -142,6 +146,9 @@ class _AddNewServiceState extends State<AddNewService> {
     }
 
     loadData();
+    if (widget.existingService?.providerId != null && isAdsFeatureEnabled) {
+      _loadAdvertisementStatus(widget.existingService!.providerId!);
+    }
   }
 
   // ============================================================
@@ -609,7 +616,49 @@ class _AddNewServiceState extends State<AddNewService> {
           result["message"]?.toString() ?? "Service saved successfully.",
         );
 
-        Navigator.pop(context, true);
+        final savedOfferingId = widget.existingService?.providerId ??
+            int.tryParse((result["provider_id"] ??
+                        (result["service"] is Map
+                            ? result["service"]["provider_id"]
+                            : null) ??
+                        "")
+                    .toString());
+
+        if (widget.existingService == null &&
+            isAdsFeatureEnabled &&
+            savedOfferingId != null &&
+            savedOfferingId > 0) {
+          final wantAd = await showDialog<bool>(
+            context: context,
+            builder: (ctx) => AlertDialog(
+              title: const Text("Promote This Service?"),
+              content: const Text(
+                "Your service is saved. Would you like to request an advertisement for this service? (No money is transferred through this app.)",
+              ),
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.pop(ctx, false),
+                  child: const Text("Not Now"),
+                ),
+                ElevatedButton(
+                  onPressed: () => Navigator.pop(ctx, true),
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: const Color(0xFF1565C0),
+                    foregroundColor: Colors.white,
+                  ),
+                  child: const Text("Request Advertisement"),
+                ),
+              ],
+            ),
+          );
+          if (wantAd == true && mounted) {
+            await _openRequestAdDialog(savedOfferingId);
+          }
+        }
+
+        if (mounted) {
+          Navigator.pop(context, true);
+        }
       } else {
         showMessage(result["message"]?.toString() ?? "Could not save service.");
       }
@@ -688,6 +737,308 @@ class _AddNewServiceState extends State<AddNewService> {
 
       showMessage(e.toString().replaceAll("Exception: ", ""));
     }
+  }
+
+  // ============================================================
+  // LOAD & DISPLAY ADVERTISEMENT STATUS FOR THIS SERVICE
+  // ============================================================
+
+  Future<void> _loadAdvertisementStatus(int offeringId) async {
+    final userId = currentUser?.userId;
+    if (!isAdsFeatureEnabled || userId == null) return;
+    if (mounted) setState(() => _isLoadingAdStatus = true);
+    try {
+      final res = widget.apiGet != null
+          ? await widget.apiGet!('/api/ads/requests?user_id=$userId')
+          : await ApiService.get(
+              '/api/ads/requests',
+              queryParameters: {'user_id': '$userId'},
+              headers: {'x-user-id': '$userId'},
+            );
+      Map<String, dynamic>? matched;
+      if (res is Map && res['requests'] is List) {
+        for (final raw in (res['requests'] as List)) {
+          if (raw is! Map) continue;
+          final rOfferingId = int.tryParse(
+            (raw['provider_offering_id'] ?? raw['provider_id'] ?? '').toString(),
+          );
+          if (rOfferingId == offeringId) {
+            matched = Map<String, dynamic>.from(raw);
+            break; // Backend returns newest first (ORDER BY ad_request_id DESC)
+          }
+        }
+      }
+      if (!mounted) return;
+      setState(() {
+        _latestAdRequest = matched;
+        _isLoadingAdStatus = false;
+      });
+    } catch (_) {
+      if (mounted) setState(() => _isLoadingAdStatus = false);
+    }
+  }
+
+  Color _adStatusColor(String status) {
+    switch (status) {
+      case 'Active':
+        return Colors.green.shade700;
+      case 'Pending Admin Review':
+        return Colors.orange.shade800;
+      case 'Waiting for Demo Payment':
+        return Colors.blue.shade700;
+      case 'Payment Submitted — Waiting for Admin Approval':
+        return Colors.purple.shade700;
+      case 'Rejected':
+      case 'Payment Rejected':
+        return Colors.red.shade700;
+      default:
+        return Colors.grey.shade700;
+    }
+  }
+
+  String _formatAdDate(String raw) {
+    final parsed = DateTime.tryParse(raw.trim());
+    if (parsed == null) return raw.length >= 10 ? raw.substring(0, 10) : raw;
+    final local = parsed.isUtc ? parsed.toLocal() : parsed;
+    final mm = local.month.toString().padLeft(2, '0');
+    final dd = local.day.toString().padLeft(2, '0');
+    return '${local.year}-$mm-$dd';
+  }
+
+  String _fmtAdNum(dynamic raw) {
+    final v = double.tryParse((raw ?? '').toString());
+    if (v == null) return (raw ?? '0').toString();
+    return v == v.roundToDouble() ? v.round().toString() : v.toStringAsFixed(2);
+  }
+
+  Widget _buildAdvertisementStatusSection(int offeringId) {
+    if (_isLoadingAdStatus && _latestAdRequest == null) {
+      return const Padding(
+        padding: EdgeInsets.symmetric(vertical: 8),
+        child: LinearProgressIndicator(minHeight: 2),
+      );
+    }
+
+    final req = _latestAdRequest;
+    final status = (req?['status'] ?? '').toString().trim();
+    final canRequestNew = req == null ||
+        status == 'Rejected' ||
+        status == 'Expired';
+    final canPay = status == 'Waiting for Demo Payment' ||
+        status == 'Payment Rejected';
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        if (req != null) ...[
+          Container(
+            padding: const EdgeInsets.all(14),
+            decoration: BoxDecoration(
+              color: const Color(0xFFF8FAFC),
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(
+                color: _adStatusColor(status).withValues(alpha: 0.35),
+              ),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text(
+                  'Advertisement Status',
+                  style: TextStyle(
+                    fontSize: 14,
+                    fontWeight: FontWeight.bold,
+                    color: Color(0xFF1E293B),
+                  ),
+                ),
+                const SizedBox(height: 6),
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 4,
+                  ),
+                  decoration: BoxDecoration(
+                    color: _adStatusColor(status).withValues(alpha: 0.12),
+                    borderRadius: BorderRadius.circular(8),
+                  ),
+                  child: Text(
+                    status,
+                    softWrap: true,
+                    style: TextStyle(
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w700,
+                      color: _adStatusColor(status),
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 8),
+                Text(
+                  'Duration: ${req['duration_days'] ?? 0} days',
+                  style: TextStyle(fontSize: 13, color: Colors.grey.shade800),
+                ),
+                Text(
+                  'Total amount: Rs. ${_fmtAdNum(req['final_amount'] ?? req['calculated_amount'])}',
+                  style: TextStyle(fontSize: 13, color: Colors.grey.shade800),
+                ),
+                if ((req['activated_at'] ?? '').toString().trim().isNotEmpty)
+                  Text(
+                    'Start date: ${_formatAdDate(req['activated_at'].toString())}',
+                    style: TextStyle(fontSize: 12.5, color: Colors.grey.shade700),
+                  ),
+                if ((req['expires_at'] ?? '').toString().trim().isNotEmpty)
+                  Text(
+                    'End date: ${_formatAdDate(req['expires_at'].toString())}',
+                    style: TextStyle(fontSize: 12.5, color: Colors.grey.shade700),
+                  ),
+                if ((req['admin_message'] ?? '').toString().trim().isNotEmpty) ...[
+                  const SizedBox(height: 4),
+                  Text(
+                    "Admin's note: ${req['admin_message'].toString().trim()}",
+                    style: TextStyle(fontSize: 12.5, color: Colors.grey.shade700),
+                  ),
+                ],
+                if (canPay) ...[
+                  const SizedBox(height: 10),
+                  SizedBox(
+                    width: double.infinity,
+                    child: ElevatedButton.icon(
+                      onPressed: () async {
+                        final adId = int.tryParse(
+                          (req['ad_request_id'] ?? '').toString(),
+                        );
+                        if (adId == null) return;
+                        final paid = await Navigator.of(context).push<bool>(
+                          MaterialPageRoute(
+                            builder: (_) => AdvertisementPaymentScreen(
+                              adRequestId: adId,
+                              apiGet: widget.apiGet != null
+                                  ? (e, {queryParameters, headers}) {
+                                      final qp = queryParameters;
+                                      final url = (qp != null && qp.isNotEmpty)
+                                          ? '$e?${Uri(queryParameters: qp).query}'
+                                          : e;
+                                      return widget.apiGet!(url);
+                                    }
+                                  : null,
+                              apiPost: widget.apiPost != null
+                                  ? (e, {body, headers}) =>
+                                      widget.apiPost!(e, body: body)
+                                  : null,
+                            ),
+                          ),
+                        );
+                        if (paid == true && mounted) {
+                          await _loadAdvertisementStatus(offeringId);
+                        }
+                      },
+                      icon: const Icon(Icons.account_balance_wallet_outlined, size: 18),
+                      style: ElevatedButton.styleFrom(
+                        backgroundColor: const Color(0xFF1565C0),
+                        foregroundColor: Colors.white,
+                      ),
+                      label: Text(
+                        status == 'Payment Rejected'
+                            ? 'Resubmit Payment'
+                            : 'Pay Rs. ${_fmtAdNum(req['final_amount'] ?? req['calculated_amount'])}',
+                      ),
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+          const SizedBox(height: 10),
+        ],
+        if (canRequestNew)
+          SizedBox(
+            width: double.infinity,
+            height: 48,
+            child: OutlinedButton.icon(
+              onPressed: isSaving
+                  ? null
+                  : () => _openRequestAdDialog(offeringId),
+              icon: const Icon(Icons.campaign_outlined),
+              label: const Text(
+                "Request Advertisement",
+                style: TextStyle(
+                  fontSize: 15,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+              style: OutlinedButton.styleFrom(
+                foregroundColor: const Color(0xFF1565C0),
+                side: const BorderSide(color: Color(0xFF1565C0)),
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(12),
+                ),
+              ),
+            ),
+          ),
+      ],
+    );
+  }
+
+  // ============================================================
+  // REQUEST ADVERTISEMENT FOR THIS SERVICE (SIMULATED DEMO)
+  // ============================================================
+
+  Future<void> _openRequestAdDialog(int offeringId) async {
+    if (!isAdsFeatureEnabled) return;
+    final userId = currentUser?.userId;
+    if (userId == null) {
+      showMessage("User is not logged in.");
+      return;
+    }
+
+    double? ratePerDay;
+    try {
+      final settingsRes = widget.apiGet != null
+          ? await widget.apiGet!('/api/ads/settings')
+          : await ApiService.get('/api/ads/settings');
+      if (settingsRes is Map && settingsRes['settings'] is Map) {
+        final s = settingsRes['settings'] as Map;
+        if (s['pricing_available'] == true && s['price_per_day'] != null) {
+          ratePerDay = double.tryParse(s['price_per_day'].toString());
+        }
+      }
+    } catch (_) {
+      ratePerDay = null;
+    }
+
+    if (!mounted) return;
+    if (ratePerDay == null || ratePerDay <= 0) {
+      await showDialog<void>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text("Request Advertisement"),
+          content: const Text("Advertisement pricing is not available yet."),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text("OK"),
+            ),
+          ],
+        ),
+      );
+      return;
+    }
+
+    final resultMessage = await showDialog<String>(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) => _RequestAdvertisementDialog(
+        serviceName: selectedServiceName.isNotEmpty
+            ? selectedServiceName
+            : widget.serviceType,
+        ratePerDay: ratePerDay!,
+        offeringId: offeringId,
+        userId: userId,
+        apiPost: widget.apiPost,
+      ),
+    );
+    if (!mounted || resultMessage == null || resultMessage.isEmpty) return;
+    showMessage(resultMessage);
+    await _loadAdvertisementStatus(offeringId);
   }
 
   // ============================================================
@@ -1160,7 +1511,7 @@ class _AddNewServiceState extends State<AddNewService> {
                                           ? "Reactivate & Save Service"
                                           : editMode
                                               ? "Update Service"
-                                              : "Save Service",
+                                              : "Post Service",
                                   style: const TextStyle(
                                     fontSize: 16,
                                     fontWeight: FontWeight.bold,
@@ -1170,6 +1521,15 @@ class _AddNewServiceState extends State<AddNewService> {
                       },
                     ),
                   ),
+
+                  if (editMode &&
+                      isAdsFeatureEnabled &&
+                      widget.existingService?.providerId != null) ...[
+                    const SizedBox(height: 12),
+                    _buildAdvertisementStatusSection(
+                      widget.existingService!.providerId!,
+                    ),
+                  ],
 
                   const SizedBox(height: 30),
                 ],
@@ -1188,5 +1548,168 @@ class _AddNewServiceState extends State<AddNewService> {
     radiusController.dispose();
 
     super.dispose();
+  }
+}
+
+/// Owns the duration [TextEditingController] so it is disposed strictly after
+/// the dialog route's exit animation completes and the [TextField] unmounts.
+class _RequestAdvertisementDialog extends StatefulWidget {
+  final String serviceName;
+  final double ratePerDay;
+  final int offeringId;
+  final int userId;
+  final ProviderServiceApiWrite? apiPost;
+
+  const _RequestAdvertisementDialog({
+    required this.serviceName,
+    required this.ratePerDay,
+    required this.offeringId,
+    required this.userId,
+    this.apiPost,
+  });
+
+  @override
+  State<_RequestAdvertisementDialog> createState() =>
+      _RequestAdvertisementDialogState();
+}
+
+class _RequestAdvertisementDialogState
+    extends State<_RequestAdvertisementDialog> {
+  final TextEditingController _durationCtrl = TextEditingController(text: '7');
+  bool _submitting = false;
+  String? _inlineError;
+
+  @override
+  void dispose() {
+    _durationCtrl.dispose();
+    super.dispose();
+  }
+
+  String _formatAmount(double value) {
+    if (value == value.roundToDouble()) return value.round().toString();
+    return value.toStringAsFixed(2);
+  }
+
+  Future<void> _submit(int days) async {
+    if (_submitting || days < 1 || days > 365) return;
+    setState(() {
+      _submitting = true;
+      _inlineError = null;
+    });
+    try {
+      final body = {
+        'provider_user_id': widget.userId,
+        'provider_offering_id': widget.offeringId,
+        'duration_days': days,
+      };
+      final res = widget.apiPost != null
+          ? await widget.apiPost!('/api/ads/requests', body: body)
+          : await ApiService.post(
+              '/api/ads/requests',
+              body: body,
+              headers: {'x-user-id': '${widget.userId}'},
+            );
+      if (!mounted) return;
+      final msg =
+          res['message']?.toString() ?? 'Advertisement request submitted.';
+      Navigator.of(context).pop(msg);
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _submitting = false;
+        _inlineError = e.toString().replaceFirst('Exception: ', '');
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final days = int.tryParse(_durationCtrl.text.trim()) ?? 0;
+    final total = days > 0 ? widget.ratePerDay * days : 0.0;
+    final rateLabel = _formatAmount(widget.ratePerDay);
+    final totalLabel = _formatAmount(total);
+
+    return AlertDialog(
+      title: const Text("Request Advertisement"),
+      content: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              "Service: ${widget.serviceName}",
+              style: const TextStyle(fontWeight: FontWeight.w600),
+            ),
+            const SizedBox(height: 8),
+            Text("Rate: Rs. $rateLabel / day"),
+            const SizedBox(height: 12),
+            TextField(
+              controller: _durationCtrl,
+              enabled: !_submitting,
+              keyboardType: TextInputType.number,
+              decoration: const InputDecoration(
+                labelText: "Duration (days)",
+                border: OutlineInputBorder(),
+              ),
+              onChanged: (_) => setState(() {
+                _inlineError = null;
+              }),
+            ),
+            const SizedBox(height: 12),
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(
+                color: const Color(0xFFE3F2FD),
+                borderRadius: BorderRadius.circular(8),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    "Estimated Amount: Rs. $totalLabel",
+                    style: const TextStyle(
+                      fontWeight: FontWeight.bold,
+                      color: Color(0xFF1565C0),
+                    ),
+                  ),
+                  const SizedBox(height: 4),
+                  const Text(
+                    "No money is transferred through this app.",
+                    style: TextStyle(fontSize: 12),
+                  ),
+                ],
+              ),
+            ),
+            if (_inlineError != null && _inlineError!.isNotEmpty) ...[
+              const SizedBox(height: 10),
+              Text(
+                _inlineError!,
+                style: TextStyle(
+                  color: Colors.red.shade700,
+                  fontSize: 12.5,
+                  fontWeight: FontWeight.w500,
+                ),
+              ),
+            ],
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: _submitting ? null : () => Navigator.of(context).pop(),
+          child: const Text("Cancel"),
+        ),
+        ElevatedButton(
+          onPressed:
+              (_submitting || days < 1 || days > 365) ? null : () => _submit(days),
+          style: ElevatedButton.styleFrom(
+            backgroundColor: const Color(0xFF1565C0),
+            foregroundColor: Colors.white,
+          ),
+          child: Text(_submitting ? "Sending..." : "Submit Request"),
+        ),
+      ],
+    );
   }
 }

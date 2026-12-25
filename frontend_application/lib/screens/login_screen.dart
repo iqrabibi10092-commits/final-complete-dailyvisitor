@@ -1,9 +1,11 @@
 import 'package:flutter/material.dart';
+import 'package:frontend_application/screens/admin/admin_dashboard.dart';
 import 'package:frontend_application/screens/provider/provider_dashboard.dart';
 import 'package:frontend_application/screens/resident/resident_dashboard.dart';
 
 import 'signup_screen.dart';
 import '../models/user_model.dart';
+import '../services/ad_feature_config.dart';
 import '../services/api_service.dart';
 import '../services/global.dart';
 import '../services/provider_tracking_service.dart';
@@ -143,6 +145,36 @@ class _LoginScreenState extends State<LoginScreen> {
         } else {
           ProviderTrackingService.instance.stopTracking();
         }
+      }
+
+      if (roleUpper == "ADMIN") {
+        if (!isAdsFeatureEnabled) {
+          if (!mounted) return;
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(
+              content: Text(
+                "Admin and Advertisement features are currently disabled.",
+              ),
+            ),
+          );
+          return;
+        }
+        if (!mounted) return;
+        Navigator.pushReplacement(
+          context,
+          MaterialPageRoute(
+            builder: (context) => AdminDashboard(
+              apiGet: widget.apiGet != null
+                  ? (e, {queryParameters, headers}) =>
+                      widget.apiGet!(e, queryParameters: queryParameters)
+                  : null,
+              apiPut: widget.apiPut != null
+                  ? (e, {body, headers}) => widget.apiPut!(e, body: body)
+                  : null,
+            ),
+          ),
+        );
+        return;
       }
 
       final isResident = roleUpper == "RESIDENT";
@@ -328,6 +360,68 @@ class _LoginScreenState extends State<LoginScreen> {
                 ),
               ],
             ),
+
+            if (isAdsFeatureEnabled) ...[
+              const SizedBox(height: 24),
+
+              // Admin Demo Login (FYP Demo Only)
+              Container(
+                width: double.infinity,
+                padding: const EdgeInsets.all(14),
+                decoration: BoxDecoration(
+                  color: const Color(0xFFF5F7FB),
+                  borderRadius: BorderRadius.circular(14),
+                  border: Border.all(color: Colors.blueGrey.shade200),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        const Icon(
+                          Icons.admin_panel_settings_outlined,
+                          color: Color(0xFF1565C0),
+                          size: 20,
+                        ),
+                        const SizedBox(width: 8),
+                        const Expanded(
+                          child: Text(
+                            "Admin Demo Login",
+                            style: TextStyle(
+                              fontSize: 15,
+                              fontWeight: FontWeight.bold,
+                              color: Color(0xFF1565C0),
+                            ),
+                          ),
+                        ),
+                        TextButton(
+                          onPressed: () {
+                            emailController.text = kFypDemoAdminEmail;
+                            passwordController.text = kFypDemoAdminPassword;
+                          },
+                          child: const Text("Fill"),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 4),
+                    SelectableText(
+                      "Email: $kFypDemoAdminEmail",
+                      style: const TextStyle(fontSize: 13),
+                    ),
+                    const SizedBox(height: 2),
+                    SelectableText(
+                      "Password: $kFypDemoAdminPassword",
+                      style: const TextStyle(fontSize: 13),
+                    ),
+                    const SizedBox(height: 4),
+                    Text(
+                      "FYP demo only — offline local Admin account.",
+                      style: TextStyle(fontSize: 11, color: Colors.grey.shade600),
+                    ),
+                  ],
+                ),
+              ),
+            ],
           ],
         ),
       ),

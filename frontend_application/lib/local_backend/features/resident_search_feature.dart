@@ -3,6 +3,7 @@ import 'package:sqlite3/sqlite3.dart';
 import '../api_router.dart';
 import '../helpers/app_helpers.dart';
 import '../helpers/schedule_helpers.dart';
+import 'price_revisions_feature.dart';
 
 class ResidentCatalogAndSearchHandler {
   static const Map<String, String> _canonicalWeekdays = {
@@ -35,6 +36,8 @@ class ResidentCatalogAndSearchHandler {
   }
 
   static LocalResponse getCatalog(Database db) {
+    PriceRevisionsHandler.applyDuePriceRevisions(db);
+
     final rows = db.select(
       '''
       SELECT Id AS id, name, service_name, unit
@@ -118,6 +121,8 @@ class ResidentCatalogAndSearchHandler {
         residentLon = (resAddr.first['longitude'] as num?)?.toDouble();
       }
     }
+
+    PriceRevisionsHandler.applyDuePriceRevisions(db);
 
     final rows = db.select(
       '''
@@ -394,6 +399,7 @@ class ResidentCatalogAndSearchHandler {
             SELECT dr2.comment
             FROM DeliveryRatings dr2
             WHERE dr2.ratee_user_id = dr.ratee_user_id
+              AND dr2.is_public = 1
               AND dr2.comment IS NOT NULL
               AND LENGTH(TRIM(dr2.comment)) > 0
             ORDER BY dr2.rating_id DESC
@@ -579,6 +585,8 @@ class ResidentCatalogAndSearchHandler {
     final hasFilter = category != null &&
         category.isNotEmpty &&
         category.toLowerCase() != 'all';
+
+    PriceRevisionsHandler.applyDuePriceRevisions(db);
 
     final rows = db.select(
       '''

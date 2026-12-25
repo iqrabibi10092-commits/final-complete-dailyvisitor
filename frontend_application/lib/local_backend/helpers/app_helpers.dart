@@ -502,6 +502,75 @@ class LocalMediaHelper {
     final f = File(p.join(dir.path, fileName));
     return f.existsSync() ? f : null;
   }
+
+  static int _complaintFileSeq = 0;
+
+  static Future<Directory> _getComplaintsDir() async {
+    final String basePath;
+    if (_customRootDir != null) {
+      basePath = _customRootDir!;
+    } else {
+      final docs = await getApplicationDocumentsDirectory();
+      basePath = docs.path;
+    }
+    final dir = Directory(p.join(basePath, 'uploads', 'complaints'));
+    if (!dir.existsSync()) {
+      dir.createSync(recursive: true);
+    }
+    return dir;
+  }
+
+  /// Synchronously resolves a `/uploads/complaints/...` path to a local path.
+  static String? resolveComplaintPathSync(String? publicOrRelativePath) {
+    if (publicOrRelativePath == null || publicOrRelativePath.isEmpty) return null;
+    final root = _customRootDir ?? _cachedDocsDir;
+    if (root == null) return null;
+    final normalized = publicOrRelativePath.replaceAll('\\', '/');
+    final fileName = p.basename(normalized);
+    if (fileName.isEmpty) return null;
+    return p.join(root, 'uploads', 'complaints', fileName);
+  }
+
+  /// Validates and saves complaint photographic evidence locally using a unique
+  /// filename under `/uploads/complaints/`. Never stores image bytes in SQLite.
+  static Future<String> saveComplaintImage({
+    required int residentId,
+    required Uint8List bytes,
+    String? originalFilename,
+  }) async {
+    if (bytes.isEmpty) {
+      throw const FormatException('Selected image file is empty.');
+    }
+    if (bytes.length > maxProfileImageBytes) {
+      throw const FormatException(
+        'Complaint photo exceeds the maximum size limit of 5 MB.',
+      );
+    }
+    if (!isValidImageMagicBytes(bytes)) {
+      throw const FormatException(
+        'Invalid image file. Only valid JPG, JPEG, and PNG images are allowed.',
+      );
+    }
+    final ext = normalizeExtension(originalFilename, bytes) ?? '.jpg';
+    _complaintFileSeq = (_complaintFileSeq + 1) % 100000;
+    final ts = DateTime.now().microsecondsSinceEpoch;
+    final fileName = 'complaint_${residentId}_${ts}_$_complaintFileSeq$ext';
+    final dir = await _getComplaintsDir();
+    final file = File(p.join(dir.path, fileName));
+    await file.writeAsBytes(bytes, flush: true);
+    return '/uploads/complaints/$fileName';
+  }
+
+  /// Resolves a `/uploads/complaints/...` path to a local [File] if it exists.
+  static Future<File?> resolveComplaintFile(String? publicOrRelativePath) async {
+    if (publicOrRelativePath == null || publicOrRelativePath.isEmpty) return null;
+    final normalized = publicOrRelativePath.replaceAll('\\', '/');
+    final fileName = p.basename(normalized);
+    if (fileName.isEmpty || fileName == '.' || fileName == '..') return null;
+    final dir = await _getComplaintsDir();
+    final f = File(p.join(dir.path, fileName));
+    return f.existsSync() ? f : null;
+  }
 }
 
 /// Standard RFC 2898 PBKDF2-HMAC-SHA256 password hashing helper (pure Dart,

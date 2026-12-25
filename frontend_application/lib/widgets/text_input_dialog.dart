@@ -117,6 +117,7 @@ class TextInputDialog extends StatefulWidget {
 class _TextInputDialogState extends State<TextInputDialog> {
   late final TextEditingController _controller;
   late final TextEditingController _secondaryController;
+  bool _commentIsPublic = true;
   String? _errorText;
 
   @override
@@ -148,6 +149,7 @@ class _TextInputDialogState extends State<TextInputDialog> {
       Navigator.of(context).pop(<String, String?>{
         'reason': text,
         'comment': comment.isEmpty ? null : comment,
+        'is_public': _commentIsPublic ? '1' : '0',
       });
       return;
     }
@@ -195,6 +197,35 @@ class _TextInputDialogState extends State<TextInputDialog> {
                   hintText: widget.secondaryHintText,
                   border: const OutlineInputBorder(),
                 ),
+              ),
+              const SizedBox(height: 4),
+              Row(
+                children: [
+                  const Text(
+                    'Comment:',
+                    style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+                  ),
+                  const SizedBox(width: 8),
+                  ChoiceChip(
+                    key: const Key('termination_visibility_public'),
+                    label: const Text('Public', style: TextStyle(fontSize: 11.5)),
+                    selected: _commentIsPublic,
+                    visualDensity: VisualDensity.compact,
+                    onSelected: (_) => setState(() => _commentIsPublic = true),
+                  ),
+                  const SizedBox(width: 6),
+                  ChoiceChip(
+                    key: const Key('termination_visibility_private'),
+                    label: const Text('Private', style: TextStyle(fontSize: 11.5)),
+                    selected: !_commentIsPublic,
+                    visualDensity: VisualDensity.compact,
+                    onSelected: (_) => setState(() => _commentIsPublic = false),
+                  ),
+                ],
+              ),
+              Text(
+                'Termination reason always stays private between both parties.',
+                style: TextStyle(fontSize: 11, color: Colors.grey.shade600),
               ),
             ],
           ],

@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 
+import '../../local_backend/features/price_revisions_feature.dart';
 import '../../services/api_service.dart';
 import '../../services/app_clock_service.dart';
 import '../../services/global.dart';
@@ -286,8 +287,10 @@ class _ResidentServiceDetailsState extends State<ResidentServiceDetails> {
       title: 'Request Unsubscribe',
       description:
           'Submitting this request will immediately pause future deliveries for this subscription while awaiting provider approval.',
-      labelText: 'Termination Reason',
+      labelText: 'Termination Reason (private)',
       hintText: 'e.g., Moving out / No longer needed',
+      secondaryLabelText: 'Written feedback about provider (optional)',
+      secondaryHintText: 'Share optional feedback about your experience...',
       confirmText: 'Submit Request',
       confirmColor: Colors.red.shade600,
       maxLines: 3,
@@ -299,6 +302,7 @@ class _ResidentServiceDetailsState extends State<ResidentServiceDetails> {
     );
     final submittedReason = resultMap?['reason'];
     final submittedComment = resultMap?['comment'];
+    final submittedIsPublic = resultMap?['is_public'] != '0';
     if (submittedReason == null || submittedReason.isEmpty || !mounted) return;
 
     final residentId = currentUser?.userId;
@@ -316,6 +320,7 @@ class _ResidentServiceDetailsState extends State<ResidentServiceDetails> {
           'user_id': residentId,
           'reason': submittedReason,
           'comment': ?submittedComment,
+          'is_public': submittedIsPublic,
         },
         headers: {'x-user-id': residentId.toString()},
       );
@@ -679,7 +684,22 @@ class _ResidentServiceDetailsState extends State<ResidentServiceDetails> {
         service?['provider_contact']?.toString() ?? '';
     final status =
         ServiceScheduleHelper.normalizeStatus(service?['status'] ?? 'Active');
-    final price = service?['service_price']?.toString() ?? '250';
+    final rawEffectivePrice =
+        num.tryParse((service?['service_price'] ?? service?['unit_price'] ?? 0).toString()) ?? 0;
+    final price = rawEffectivePrice == rawEffectivePrice.roundToDouble()
+        ? rawEffectivePrice.round().toString()
+        : rawEffectivePrice.toStringAsFixed(2);
+    final upcomingRev = service?['upcoming_price_revision'] is Map
+        ? Map<String, dynamic>.from(service!['upcoming_price_revision'] as Map)
+        : null;
+    final subscribedPriceNum =
+        num.tryParse((service?['subscribed_price'] ?? 0).toString()) ?? 0;
+    final latestAppliedRev = service?['latest_applied_revision'] is Map
+        ? Map<String, dynamic>.from(service!['latest_applied_revision'] as Map)
+        : null;
+    final previousPriceNum = latestAppliedRev != null
+        ? (num.tryParse((latestAppliedRev['previous_price'] ?? 0).toString()) ?? 0)
+        : subscribedPriceNum;
     final unit = service?['price_unit'] ?? service?['unit'] ?? 'unit';
     final repeatType = service?['repeat_type']?.toString() ?? 'Weekly';
     final serviceType = service?['service_type']?.toString() ?? 'Regular';
@@ -688,11 +708,6 @@ class _ResidentServiceDetailsState extends State<ResidentServiceDetails> {
         ServiceScheduleHelper.decodeSchedule(service?['schedule']);
     final timeWindow =
         ServiceScheduleHelper.formatTimeWindow(service ?? {});
-    final deliveryDaysList =
-        ServiceScheduleHelper.getDeliveryDays(service ?? {});
-    final deliveryDaysDisplay = deliveryDaysList.join(', ');
-    final quantityDisplay =
-        ServiceScheduleHelper.getDeliveryQuantity(service ?? {});
     final shiftDisplay =
         ServiceScheduleHelper.getDeliveryShifts(service ?? {});
     final fullAddress = (service?['address'] ?? '').toString().trim();
@@ -965,12 +980,6 @@ class _ResidentServiceDetailsState extends State<ResidentServiceDetails> {
                   ),
                   const SizedBox(height: 12),
                   _detailRow(
-                    icon: Icons.calendar_today_outlined,
-                    label: 'Delivery Days',
-                    value: deliveryDaysDisplay,
-                  ),
-                  const SizedBox(height: 12),
-                  _detailRow(
                     icon: Icons.access_time_rounded,
                     label: 'Time / Shift',
                     value: shiftDisplay.isNotEmpty &&
@@ -978,20 +987,30 @@ class _ResidentServiceDetailsState extends State<ResidentServiceDetails> {
                         ? '$shiftDisplay ($timeWindow)'
                         : timeWindow,
                   ),
-                  if (quantityDisplay.isNotEmpty) ...[
-                    const SizedBox(height: 12),
-                    _detailRow(
-                      icon: Icons.scale_outlined,
-                      label: 'Quantity',
-                      value: quantityDisplay,
-                    ),
-                  ],
                   const SizedBox(height: 12),
                   _detailRow(
                     icon: Icons.payments_outlined,
-                    label: 'Price',
-                    value: 'Rs. $price / $unit',
+                    label: 'Current Price',
+                    value: '${PriceRevisionsHandler.formatRs(rawEffectivePrice)} / $unit',
                   ),
+                  if (previousPriceNum > 0 &&
+                      (previousPriceNum - rawEffectivePrice).abs() > 0.001) ...[
+                    const SizedBox(height: 6),
+                    _detailRow(
+                      icon: Icons.history,
+                      label: 'Previous Price',
+                      value: '${PriceRevisionsHandler.formatRs(previousPriceNum)} / $unit',
+                    ),
+                  ],
+                  if (upcomingRev != null) ...[
+                    const SizedBox(height: 6),
+                    _detailRow(
+                      icon: Icons.local_offer_outlined,
+                      label: 'Upcoming Price',
+                      value:
+                          '${PriceRevisionsHandler.formatRs((upcomingRev['new_price'] as num?) ?? 0)} / $unit (from ${PriceRevisionsHandler.formatReadableDate((upcomingRev['effective_date'] ?? '').toString())})',
+                    ),
+                  ],
                   if (fullAddress.isNotEmpty) ...[
                     const SizedBox(height: 12),
                     _detailRow(

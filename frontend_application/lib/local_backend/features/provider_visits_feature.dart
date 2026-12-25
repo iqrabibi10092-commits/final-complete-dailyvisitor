@@ -4,7 +4,9 @@ import 'package:sqlite3/sqlite3.dart';
 
 import '../api_router.dart';
 import '../db_manager.dart';
+import '../features/alternative_products_feature.dart';
 import '../features/attendance_tracking_feature.dart';
+import '../features/provider_services_feature.dart';
 import '../helpers/app_helpers.dart';
 import '../helpers/date_and_sharing_helpers.dart';
 import '../helpers/schedule_helpers.dart';
@@ -40,6 +42,7 @@ class ProviderVisitsHandler {
     required int providerUserId,
     required String targetDateStr,
   }) {
+    ProviderHandler.finalizeDueScheduledEndings(db);
     final offeringIds = _getProviderOfferingIds(db, providerUserId);
     final provCoordsRows = db.select(
       '''
@@ -298,13 +301,71 @@ class ProviderVisitsHandler {
       final att = attRows.isNotEmpty ? Map<String, dynamic>.from(attRows.first) : null;
 
       final firstShift = matchedShifts.isNotEmpty ? matchedShifts.first : null;
-      final shiftTitle = (firstShift?['title'] ?? '').toString().trim();
-      final rawAvailStart = (parsed['availability_start_time'] ?? '').toString().trim();
-      final rawAvailEnd = (parsed['availability_end_time'] ?? '').toString().trim();
+      var shiftTitle = (firstShift?['title'] ?? firstShift?['shift'] ?? '').toString().trim();
+      var rawAvailStart = (parsed['availability_start_time'] ?? '').toString().trim();
+      var rawAvailEnd = (parsed['availability_end_time'] ?? '').toString().trim();
       final rawSrFrom = (row['sr_from_time'] ?? '').toString().trim();
       final rawSrTo = (row['sr_to_time'] ?? '').toString().trim();
-      final rawShiftFrom = (firstShift?['from_time'] ?? '').toString().trim();
-      final rawShiftTo = (firstShift?['to_time'] ?? '').toString().trim();
+      var rawShiftFrom = (firstShift?['from_time'] ?? '').toString().trim();
+      var rawShiftTo = (firstShift?['to_time'] ?? '').toString().trim();
+
+      // Ordinary Extra requests linked to a parent Regular subscription follow
+      // the parent's selected delivery window for targetDateStr rather than the
+      // provider's broader shift window. Does NOT rewrite historical DB rows.
+      final parentReqIdVal = int.tryParse((parsed['parent_request_id'] ?? '').toString());
+      if ((parsed['request_kind'] ?? '').toString() == 'Extra' &&
+          parentReqIdVal != null &&
+          parentReqIdVal > 0) {
+        final parentRows = db.select(
+          '''
+          SELECT selected_days, from_time, to_time
+          FROM ServiceRequests
+          WHERE request_id = ?
+          LIMIT 1;
+          ''',
+          [parentReqIdVal],
+        );
+        if (parentRows.isNotEmpty) {
+          final pRow = parentRows.first;
+          final pParsed = JsonScheduleHelper.parseSelectedDaysSafe(pRow['selected_days']);
+          final pAvailStart = (pParsed['availability_start_time'] ?? '').toString().trim();
+          final pAvailEnd = (pParsed['availability_end_time'] ?? '').toString().trim();
+          final pFromCol = (pRow['from_time'] ?? '').toString().trim();
+          final pToCol = (pRow['to_time'] ?? '').toString().trim();
+          if (pAvailStart.isNotEmpty && pAvailEnd.isNotEmpty) {
+            rawAvailStart = pAvailStart;
+            rawAvailEnd = pAvailEnd;
+          } else if (pFromCol.isNotEmpty && pToCol.isNotEmpty) {
+            rawAvailStart = pFromCol;
+            rawAvailEnd = pToCol;
+          }
+          if (pParsed['days'] is List) {
+            final targetDayLower = dayName.toLowerCase();
+            for (final pd in pParsed['days'] as List) {
+              if (pd is! Map) continue;
+              final pdName = (pd['day_title'] ?? pd['day'] ?? pd['name'] ?? '')
+                  .toString()
+                  .trim()
+                  .toLowerCase();
+              if (pdName == targetDayLower || pdName == 'every day' || pdName == 'all days') {
+                final pdShifts = pd['shifts'];
+                if (pdShifts is List && pdShifts.isNotEmpty && pdShifts.first is Map) {
+                  final psh = pdShifts.first as Map;
+                  final pTitle = (psh['title'] ?? psh['shift'] ?? '').toString().trim();
+                  if (pTitle.isNotEmpty) shiftTitle = pTitle;
+                  if (rawAvailStart.isEmpty && (psh['from_time'] ?? '').toString().trim().isNotEmpty) {
+                    rawShiftFrom = psh['from_time'].toString().trim();
+                  }
+                  if (rawAvailEnd.isEmpty && (psh['to_time'] ?? '').toString().trim().isNotEmpty) {
+                    rawShiftTo = psh['to_time'].toString().trim();
+                  }
+                }
+                break;
+              }
+            }
+          }
+        }
+      }
 
       String trimHhMm(String t) => t.length >= 5 ? t.substring(0, 5) : t;
       final visitFromTime = trimHhMm(
@@ -413,11 +474,18 @@ class ProviderVisitsHandler {
       final visitStatus = (altInfo.hasAlternateRecipient && rawVisitStatus == 'Paused')
           ? 'Pending'
           : (rawVisitStatus.isEmpty ? 'Pending' : rawVisitStatus);
+      final attStatus = (att?['attendance_status'] ?? '').toString().trim();
+      final isAttConfirmed =
+          attStatus == 'Confirmed' || attStatus == 'Auto-confirmed';
+      final isAttAwaitingResident = attStatus == 'Awaiting Resident';
+      final isAttDisputed = attStatus == 'Disputed';
       final isInProgress = visitStatus == 'In Progress';
       final isStopped = visitStatus == 'Stopped';
       final isArrived = visitStatus == 'Arrived';
       final isCompleted = visitStatus == 'Completed' ||
-          (att != null && att['attendance_status'] != null);
+          isAttConfirmed ||
+          isAttAwaitingResident ||
+          isAttDisputed;
       final isUnable = visitStatus == 'Unable';
       final isCancelled = visitStatus == 'Cancelled';
 
@@ -457,17 +525,21 @@ class ProviderVisitsHandler {
         }
       }
 
-      final effectiveDisplayStatus = isCompleted
-          ? 'Completed'
-          : (isArrived
-              ? 'Arrived'
-              : (isStopped
-                  ? 'Stopped'
-                  : (isInProgress
-                      ? 'In Progress'
-                      : (isUnable
-                          ? 'Unable'
-                          : (isOverdue ? 'Overdue' : visitStatus)))));
+      final effectiveDisplayStatus = isAttDisputed
+          ? 'Disputed'
+          : (isAttAwaitingResident
+              ? 'Awaiting Resident'
+              : (isCompleted
+                  ? 'Completed'
+                  : (isArrived
+                      ? 'Arrived'
+                      : (isStopped
+                          ? 'Stopped'
+                          : (isInProgress
+                              ? 'In Progress'
+                              : (isUnable
+                                  ? 'Unable'
+                                  : (isOverdue ? 'Overdue' : visitStatus)))))));
 
       final priorityGroup = (isArrived || isInProgress || isStopped)
           ? 0
@@ -502,7 +574,7 @@ class ProviderVisitsHandler {
               .toList()
           : <String>[];
 
-      visits.add({
+      final builtVisit = <String, dynamic>{
         'request_id': row['request_id'],
         'resident_id': row['resident_id'],
         'provider_id': row['provider_id'],
@@ -615,6 +687,11 @@ class ProviderVisitsHandler {
           return vmRows.isNotEmpty ? vmRows.first['message_text']?.toString() : null;
         }(),
         'is_alternative': isAssignedAlt,
+        'alternative_product': AlternativeProductsHandler.getSuggestionForDelivery(
+          db,
+          reqId,
+          targetDateStr,
+        ),
         'alternative_info': v != null &&
                 (v['proposed_provider_id'] != null ||
                     v['alternative_user_id'] != null ||
@@ -626,7 +703,91 @@ class ProviderVisitsHandler {
                 'actual_provider_id': v['actual_provider_id'],
               }
             : null,
-      });
+      };
+
+      final splitRecipientsForDate =
+          AlternateAssignmentHelper.resolveAllSplitRecipientsForDate(
+        parsed,
+        targetDateStr,
+      );
+      if (splitRecipientsForDate.isNotEmpty) {
+        for (final spEntry in splitRecipientsForDate) {
+          final spUid = int.tryParse(
+            (spEntry['recipient_user_id'] ?? '').toString(),
+          );
+          if (spUid == null || spUid <= 0) continue;
+          final spName = (spEntry['recipient_name'] ?? '').toString().trim();
+          final spQty = (spEntry['quantity'] ?? '').toString().trim();
+          final spAddrRaw = (spEntry['delivery_address'] ??
+                  spEntry['recipient_address'] ??
+                  '')
+              .toString()
+              .trim();
+          final spAddrRows = db.select(
+            '''
+            SELECT title, area, city, latitude, longitude
+            FROM Addresses
+            WHERE user_id = ?
+            ORDER BY CASE WHEN latitude IS NOT NULL AND longitude IS NOT NULL THEN 0 ELSE 1 END,
+                     address_id DESC
+            LIMIT 1;
+            ''',
+            [spUid],
+          );
+          final spAddrRow = spAddrRows.isNotEmpty ? spAddrRows.first : null;
+          final spArea = (spAddrRow?['area'] ?? '').toString().trim();
+          final spCity = (spAddrRow?['city'] ?? '').toString().trim();
+          final spTitle = (spAddrRow?['title'] ?? '').toString().trim();
+          final spLat = spAddrRow?['latitude'] as num?;
+          final spLon = spAddrRow?['longitude'] as num?;
+          final spFullAddr = spAddrRaw.isNotEmpty
+              ? spAddrRaw
+              : [spTitle, spArea, spCity]
+                  .where((p) => p.isNotEmpty)
+                  .join(', ');
+          final spHasCoords = spLat != null && spLon != null;
+          final spDistKm = (spHasCoords && provLat != null && provLon != null)
+              ? GeoHelper.calculateDistanceKm(
+                  provLat,
+                  provLon,
+                  spLat.toDouble(),
+                  spLon.toDouble(),
+                )
+              : null;
+          visits.add({
+            ...builtVisit,
+            'is_shared_delivery': true,
+            'is_split_service': true,
+            'arrangement_id': spEntry['arrangement_id'],
+            'split_group_id': spEntry['split_group_id'],
+            'split_original_quantity': spEntry['split_original_quantity'],
+            'deliver_to_user_id': spUid,
+            if (spName.isNotEmpty) 'deliver_to_name': spName,
+            if (spQty.isNotEmpty) 'quantity': spQty,
+            if ((spEntry['instructions'] ?? '').toString().trim().isNotEmpty)
+              'shared_note': spEntry['instructions'].toString().trim(),
+            'resident_address': spFullAddr.isNotEmpty ? spFullAddr : builtVisit['resident_address'],
+            'destination_address': spFullAddr.isNotEmpty ? spFullAddr : builtVisit['destination_address'],
+            if (spTitle.isNotEmpty) 'house_name': spTitle,
+            if (spArea.isNotEmpty) 'area': spArea,
+            if (spCity.isNotEmpty) 'city': spCity,
+            if (spHasCoords) 'resident_lat': spLat.toDouble(),
+            if (spHasCoords) 'resident_lon': spLon.toDouble(),
+            if (spHasCoords) 'resident_latitude': spLat.toDouble(),
+            if (spHasCoords) 'resident_longitude': spLon.toDouble(),
+            if (spHasCoords)
+              'destination_coordinates': {
+                'latitude': spLat.toDouble(),
+                'longitude': spLon.toDouble(),
+              },
+            'is_location_configured': spHasCoords || spFullAddr.isNotEmpty,
+            if (spDistKm != null) 'distance_km': spDistKm,
+            if (spDistKm != null) 'distance_display': '${spDistKm.toStringAsFixed(1)} km away',
+          });
+        }
+      } else {
+        visits.add(builtVisit);
+      }
     }
 
     visits.sort((a, b) {
@@ -760,12 +921,26 @@ class ProviderVisitsHandler {
             'request_id': reqId,
             'item_name': extraDesc.isNotEmpty ? extraDesc : svcName,
             'delivery_days': [dayDateLabel],
+            'day_quantities': [
+              {'day': dayDateLabel, 'quantity': qtyStr},
+            ],
             'shift': shiftDisplay,
             'quantity': qtyStr,
           });
         } else {
           final dList = existingEx['delivery_days'] as List<String>;
           if (!dList.contains(dayDateLabel)) dList.add(dayDateLabel);
+          final dqList =
+              existingEx['day_quantities'] as List<Map<String, dynamic>>;
+          if (!dqList.any((dq) => dq['day'] == dayDateLabel)) {
+            dqList.add({'day': dayDateLabel, 'quantity': qtyStr});
+          }
+          final distinctEx =
+              dqList.map((dq) => dq['quantity'].toString()).toSet();
+          if (distinctEx.length > 1) {
+            existingEx['quantity'] =
+                dqList.map((dq) => '${dq['day']}: ${dq['quantity']}').join(', ');
+          }
         }
       } else {
         final services = customerEntry['services'] as List<Map<String, dynamic>>;
@@ -775,11 +950,15 @@ class ProviderVisitsHandler {
           final initialDays = <String>[
             if (dayTitle.isNotEmpty) dayTitle,
           ];
+          final initialDayQtys = <Map<String, dynamic>>[
+            if (dayTitle.isNotEmpty) {'day': dayTitle, 'quantity': qtyStr},
+          ];
           services.add({
             'request_id': reqId,
             'service_name': svcName,
             'subservice_name': svcName,
             'delivery_days': initialDays,
+            'day_quantities': initialDayQtys,
             'shift': shiftDisplay,
             'quantity': qtyStr,
             'is_alternative_provider': v['is_alternative_provider'] == true,
@@ -788,6 +967,17 @@ class ProviderVisitsHandler {
         } else if (dayTitle.isNotEmpty) {
           final dList = existingSvc['delivery_days'] as List<String>;
           if (!dList.contains(dayTitle)) dList.add(dayTitle);
+          final dqList =
+              existingSvc['day_quantities'] as List<Map<String, dynamic>>;
+          if (!dqList.any((dq) => dq['day'] == dayTitle)) {
+            dqList.add({'day': dayTitle, 'quantity': qtyStr});
+          }
+          final distinctQtys =
+              dqList.map((dq) => dq['quantity'].toString()).toSet();
+          if (distinctQtys.length > 1) {
+            existingSvc['quantity'] =
+                dqList.map((dq) => '${dq['day']}: ${dq['quantity']}').join(', ');
+          }
         }
       }
     }
@@ -881,6 +1071,11 @@ class ProviderVisitsHandler {
         providerUserId: effectiveProvUserId,
         reason: body['reason']?.toString(),
         deadlineSeconds: int.tryParse((body['deadline_seconds'] ?? '').toString()),
+        deliverAsAlternative: body['deliver_as_alternative'] == true,
+        alternativeSuggestionId: int.tryParse(
+          (body['alternative_suggestion_id'] ?? '').toString(),
+        ),
+        deliveredProductName: body['delivered_product_name']?.toString(),
       );
       if (result['ok'] != true) {
         return LocalResponse(
@@ -942,6 +1137,35 @@ class ProviderVisitsHandler {
         (body['initiated_by'] ?? body['role'] ?? '').toString().trim().toUpperCase();
     final isResidentInitiated =
         initiatedBy == 'RESIDENT' || body['resident_user_id'] != null;
+
+    if (status == 'Stopped' || (isResidentInitiated && status == 'Pending')) {
+      final attCheck = db.select(
+        '''
+        SELECT attendance_status
+        FROM DeliveryAttendances
+        WHERE request_id = ? AND substr(delivery_date, 1, 10) = ?
+        LIMIT 1;
+        ''',
+        [requestId, cleanDate],
+      );
+      final attStatus = attCheck.isNotEmpty
+          ? (attCheck.first['attendance_status'] ?? '').toString().trim()
+          : '';
+      const finalAttendanceStatuses = {
+        'Confirmed',
+        'Auto-confirmed',
+        'Awaiting Resident',
+        'Disputed',
+      };
+      if (currentStatus == 'Completed' ||
+          finalAttendanceStatuses.contains(attStatus)) {
+        return LocalResponse(409, {
+          'success': false,
+          'message':
+              'This delivery is already completed or awaiting confirmation and cannot be put on hold.',
+        });
+      }
+    }
 
     final reason = body['reason']?.toString().trim();
     final nowIso = AppClockHelper.getAppNowIso(db);
@@ -1111,14 +1335,47 @@ class ProviderVisitsHandler {
         'UPDATE ServiceRequests SET selected_days = ? WHERE request_id = ?;',
         [jsonEncode(parsed), requestId],
       );
-      if (notifRecipientId != null && notifRecipientId > 0) {
+      final splitRecipientsForNotif = !isResidentInitiated
+          ? AlternateAssignmentHelper.resolveAllSplitRecipientsForDate(
+              parsed,
+              cleanDate,
+            )
+          : const <Map<String, dynamic>>[];
+      final splitTargetIds = <int>[];
+      if (splitRecipientsForNotif.isNotEmpty) {
+        for (final sp in splitRecipientsForNotif) {
+          final uid = int.tryParse((sp['recipient_user_id'] ?? '').toString());
+          if (uid != null && uid > 0 && !splitTargetIds.contains(uid)) {
+            splitTargetIds.add(uid);
+          }
+        }
+      }
+      final finalNotifRecipients = splitTargetIds.isNotEmpty
+          ? splitTargetIds
+          : (notifRecipientId != null && notifRecipientId > 0
+              ? <int>[notifRecipientId]
+              : <int>[]);
+      for (final targetUid in finalNotifRecipients) {
+        String targetMsg = notifMsg;
+        if (splitRecipientsForNotif.isNotEmpty) {
+          final match = splitRecipientsForNotif.firstWhere(
+            (sp) =>
+                int.tryParse((sp['recipient_user_id'] ?? '').toString()) ==
+                targetUid,
+            orElse: () => const <String, dynamic>{},
+          );
+          final allocQty = (match['quantity'] ?? '').toString().trim();
+          if (allocQty.isNotEmpty && !targetMsg.contains(allocQty)) {
+            targetMsg = '$targetMsg (Quantity: $allocQty)';
+          }
+        }
         final dup = txDb.select(
           '''
           SELECT notification_id FROM Notifications
           WHERE user_id = ? AND request_id = ? AND substr(service_date, 1, 10) = ? AND notification_type = ?
           LIMIT 1;
           ''',
-          [notifRecipientId, requestId, cleanDate, notifType],
+          [targetUid, requestId, cleanDate, notifType],
         );
         if (dup.isEmpty) {
           txDb.execute(
@@ -1128,11 +1385,11 @@ class ProviderVisitsHandler {
             ) VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?);
             ''',
             [
-              notifRecipientId,
+              targetUid,
               requestId,
               notifType,
               notifTitle,
-              notifMsg,
+              targetMsg,
               nowIso,
               cleanDate,
               isResidentInitiated
@@ -1262,14 +1519,44 @@ class ProviderVisitsHandler {
         'UPDATE ServiceRequests SET selected_days = ? WHERE request_id = ?;',
         [jsonEncode(parsed), requestId],
       );
-      if (arriveRecipientId != null && arriveRecipientId > 0) {
+      final splitArriveRecipients =
+          AlternateAssignmentHelper.resolveAllSplitRecipientsForDate(
+        parsed,
+        cleanDate,
+      );
+      final arriveTargetIds = <int>[];
+      if (splitArriveRecipients.isNotEmpty) {
+        for (final sp in splitArriveRecipients) {
+          final uid = int.tryParse((sp['recipient_user_id'] ?? '').toString());
+          if (uid != null && uid > 0 && !arriveTargetIds.contains(uid)) {
+            arriveTargetIds.add(uid);
+          }
+        }
+      } else if (arriveRecipientId != null && arriveRecipientId > 0) {
+        arriveTargetIds.add(arriveRecipientId);
+      }
+      for (final targetUid in arriveTargetIds) {
+        String targetArriveMsg = arriveMsg;
+        if (splitArriveRecipients.isNotEmpty) {
+          final match = splitArriveRecipients.firstWhere(
+            (sp) =>
+                int.tryParse((sp['recipient_user_id'] ?? '').toString()) ==
+                targetUid,
+            orElse: () => const <String, dynamic>{},
+          );
+          final allocQty = (match['quantity'] ?? '').toString().trim();
+          if (allocQty.isNotEmpty) {
+            targetArriveMsg =
+                'Your Provider has arrived for your ${row['sub_service_name']} delivery ($allocQty).';
+          }
+        }
         final dup = txDb.select(
           '''
           SELECT notification_id FROM Notifications
           WHERE user_id = ? AND request_id = ? AND substr(service_date, 1, 10) = ? AND notification_type = 'ServiceArrived'
           LIMIT 1;
           ''',
-          [arriveRecipientId, requestId, cleanDate],
+          [targetUid, requestId, cleanDate],
         );
         if (dup.isEmpty) {
           txDb.execute(
@@ -1279,10 +1566,10 @@ class ProviderVisitsHandler {
             ) VALUES (?, ?, 'ServiceArrived', ?, ?, 0, ?, ?, ?);
             ''',
             [
-              arriveRecipientId,
+              targetUid,
               requestId,
               'Provider Arrived',
-              arriveMsg,
+              targetArriveMsg,
               nowIso,
               cleanDate,
               effectiveProvUserId > 0 ? effectiveProvUserId : row['provider_user_id'],

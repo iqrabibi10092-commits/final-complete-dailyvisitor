@@ -2,12 +2,14 @@ import 'dart:convert';
 
 import 'package:flutter/material.dart';
 
+import '../../services/ad_feature_config.dart';
 import '../../services/api_service.dart';
 import '../../services/global.dart';
 import '../../services/notification_sort_helper.dart';
 import '../../widgets/profile_avatar.dart';
 import '../../widgets/termination_notification_card.dart';
 import '../../widgets/user_reputation_sheet.dart';
+import 'advertisement_payment_screen.dart';
 import 'provider_visits.dart';
 
 typedef ProviderNotificationsApiGet = Future<dynamic> Function(
@@ -38,6 +40,7 @@ class _ProviderNotificationsState extends State<ProviderNotifications> {
   String? errorMessage;
   int? processingRequestId;
   String? processingExtraDateKey;
+  final Map<int, String> _adRequestStatusById = <int, String>{};
 
   @override
   void initState() {
@@ -75,6 +78,29 @@ class _ProviderNotificationsState extends State<ProviderNotifications> {
           (item) => Map<String, dynamic>.from(item),
         ),
       );
+      if (isAdsFeatureEnabled) {
+        try {
+          final adsRes = await getter(
+            '/api/ads/requests',
+            queryParameters: {'user_id': '$userId'},
+            headers: {'x-user-id': '$userId'},
+          );
+          if (adsRes is Map && adsRes['requests'] is List) {
+            _adRequestStatusById.clear();
+            for (final raw in (adsRes['requests'] as List)) {
+              if (raw is! Map) continue;
+              final id = int.tryParse((raw['ad_request_id'] ?? '').toString());
+              final st = (raw['status'] ?? '').toString().trim();
+              if (id != null && st.isNotEmpty) {
+                _adRequestStatusById[id] = st;
+              }
+            }
+          }
+        } catch (_) {
+          // Non-blocking: notifications still render if ad lookup fails.
+        }
+      }
+      if (!mounted) return;
       setState(() {
         notifications
           ..clear()
@@ -169,6 +195,36 @@ class _ProviderNotificationsState extends State<ProviderNotifications> {
     } finally {
       if (mounted) setState(() => processingRequestId = null);
     }
+  }
+
+  Future<void> _submitDemoPaymentForAd(
+    Map<String, dynamic> notification,
+  ) async {
+    final userId = currentUser?.userId;
+    final adRequestId = int.tryParse(
+      (notification['related_notification_id'] ??
+              notification['ad_request_id'] ??
+              '')
+          .toString(),
+    );
+    if (userId == null || adRequestId == null || adRequestId <= 0) {
+      _showMessage('Unable to identify advertisement request.');
+      return;
+    }
+
+    final paid = await Navigator.of(context).push<bool>(
+      MaterialPageRoute(
+        builder: (_) => AdvertisementPaymentScreen(
+          adRequestId: adRequestId,
+          apiGet: widget.apiGet,
+          apiPost: widget.apiPost,
+        ),
+      ),
+    );
+    if (paid != true || !mounted) return;
+    await markRead(notification);
+    if (!mounted) return;
+    await loadNotifications();
   }
 
   Future<void> respondToFriendRequest(
@@ -1000,54 +1056,80 @@ class _ProviderNotificationsState extends State<ProviderNotifications> {
                                                   '0',
                                             ) ??
                                             0;
+                                        final publicComment =
+                                            (notification['sender_latest_public_comment'] ??
+                                                    '')
+                                                .toString()
+                                                .trim();
                                         if (senderUid == null) {
                                           return const SizedBox.shrink();
                                         }
                                         return Padding(
                                           padding: const EdgeInsets.only(bottom: 8),
-                                          child: Row(
+                                          child: Column(
+                                            crossAxisAlignment:
+                                                CrossAxisAlignment.start,
                                             children: [
-                                              Icon(
-                                                Icons.star_rounded,
-                                                size: 16,
-                                                color: Colors.amber.shade700,
-                                              ),
-                                              const SizedBox(width: 4),
-                                              Text(
-                                                totalR > 0
-                                                    ? 'Resident Rating: ${avgR.toStringAsFixed(1)} ($totalR)'
-                                                    : 'Resident Rating: New',
-                                                style: TextStyle(
-                                                  fontSize: 12,
-                                                  fontWeight: FontWeight.w600,
-                                                  color: Colors.grey.shade800,
-                                                ),
-                                              ),
-                                              const Spacer(),
-                                              TextButton(
-                                                onPressed: () =>
-                                                    showUserReputationSheet(
-                                                  context,
-                                                  userId: senderUid,
-                                                  userName: senderName,
-                                                  userImage: senderAvatarUrl,
-                                                  roleLabel: 'Resident',
-                                                  apiGet: widget.apiGet,
-                                                ),
-                                                style: TextButton.styleFrom(
-                                                  padding: const EdgeInsets.symmetric(
-                                                    horizontal: 8,
-                                                    vertical: 2,
+                                              Row(
+                                                children: [
+                                                  Icon(
+                                                    Icons.star_rounded,
+                                                    size: 16,
+                                                    color: Colors.amber.shade700,
                                                   ),
-                                                  minimumSize: Size.zero,
-                                                  tapTargetSize:
-                                                      MaterialTapTargetSize.shrinkWrap,
-                                                ),
-                                                child: const Text(
-                                                  'View Reputation',
-                                                  style: TextStyle(fontSize: 12),
-                                                ),
+                                                  const SizedBox(width: 4),
+                                                  Text(
+                                                    totalR > 0
+                                                        ? 'Resident Rating: ${avgR.toStringAsFixed(1)} ($totalR)'
+                                                        : 'Resident Rating: New',
+                                                    style: TextStyle(
+                                                      fontSize: 12,
+                                                      fontWeight: FontWeight.w600,
+                                                      color: Colors.grey.shade800,
+                                                    ),
+                                                  ),
+                                                  const Spacer(),
+                                                  TextButton(
+                                                    onPressed: () =>
+                                                        showUserReputationSheet(
+                                                      context,
+                                                      userId: senderUid,
+                                                      userName: senderName,
+                                                      userImage: senderAvatarUrl,
+                                                      roleLabel: 'Resident',
+                                                      apiGet: widget.apiGet,
+                                                    ),
+                                                    style: TextButton.styleFrom(
+                                                      padding:
+                                                          const EdgeInsets.symmetric(
+                                                        horizontal: 8,
+                                                        vertical: 2,
+                                                      ),
+                                                      minimumSize: Size.zero,
+                                                      tapTargetSize:
+                                                          MaterialTapTargetSize
+                                                              .shrinkWrap,
+                                                    ),
+                                                    child: const Text(
+                                                      'View Reputation',
+                                                      style: TextStyle(fontSize: 12),
+                                                    ),
+                                                  ),
+                                                ],
                                               ),
+                                              if (publicComment.isNotEmpty) ...[
+                                                const SizedBox(height: 3),
+                                                Text(
+                                                  '"$publicComment"',
+                                                  maxLines: 2,
+                                                  overflow: TextOverflow.ellipsis,
+                                                  style: TextStyle(
+                                                    fontSize: 11.5,
+                                                    fontStyle: FontStyle.italic,
+                                                    color: Colors.grey.shade700,
+                                                  ),
+                                                ),
+                                              ],
                                             ],
                                           ),
                                         );
@@ -1429,9 +1511,39 @@ class _ProviderNotificationsState extends State<ProviderNotifications> {
                                                   : availStart);
                                           final qtyRaw = (notification['quantity'] ?? '').toString().trim();
                                           final unitRaw = (notification['unit'] ?? '').toString().trim();
-                                          final resolvedQty = qtyRaw.isNotEmpty
-                                              ? (unitRaw.isNotEmpty ? '$qtyRaw $unitRaw' : qtyRaw)
-                                              : '';
+                                          final rawDayQtys = notification['day_quantities'];
+                                          final hasVaryingQtys =
+                                              notification['has_varying_day_quantities'] == true &&
+                                              rawDayQtys is List &&
+                                              rawDayQtys.length > 1;
+                                          final resolvedQty = hasVaryingQtys
+                                              ? (() {
+                                                  final lines = <String>[];
+                                                  for (final dq in rawDayQtys) {
+                                                    if (dq is Map) {
+                                                      final dName = (dq['day'] ?? '').toString().trim();
+                                                      final qVal = (dq['quantity'] ?? '').toString().trim();
+                                                      if (dName.isNotEmpty && qVal.isNotEmpty) {
+                                                        lines.add(unitRaw.isNotEmpty && !qVal.toLowerCase().contains(unitRaw.toLowerCase())
+                                                            ? '$dName: $qVal $unitRaw'
+                                                            : '$dName: $qVal');
+                                                      }
+                                                    }
+                                                  }
+                                                  final total = notification['total_weekly_quantity'];
+                                                  if (total is num) {
+                                                    final totalStr = (total == total.roundToDouble())
+                                                        ? total.round().toString()
+                                                        : total.toStringAsFixed(2);
+                                                    lines.add(unitRaw.isNotEmpty
+                                                        ? 'Total: $totalStr $unitRaw'
+                                                        : 'Total: $totalStr');
+                                                  }
+                                                  return lines.join('\n');
+                                                })()
+                                              : (qtyRaw.isNotEmpty
+                                                  ? (unitRaw.isNotEmpty ? '$qtyRaw $unitRaw' : qtyRaw)
+                                                  : '');
                                           final daysRaw = (notification['delivery_days'] ?? '').toString().trim();
                                           final shiftRaw = (notification['shift'] ?? '').toString().trim();
                                           final addrRaw = (notification['delivery_address'] ?? '').toString().trim();
@@ -1673,6 +1785,93 @@ class _ProviderNotificationsState extends State<ProviderNotifications> {
                                           ),
                                       ],
                                     ),
+                                    if (isAdsFeatureEnabled &&
+                                        ((notification['notification_type'] ?? '')
+                                                    .toString() ==
+                                                'AdPaymentRequested' ||
+                                            (notification['notification_type'] ?? '')
+                                                    .toString() ==
+                                                'AdPaymentRejected')) ...[
+                                      const SizedBox(height: 10),
+                                      Builder(
+                                        builder: (context) {
+                                          final adId = int.tryParse(
+                                            (notification['related_notification_id'] ??
+                                                    notification['ad_request_id'] ??
+                                                    '')
+                                                .toString(),
+                                          );
+                                          final liveStatus = adId != null
+                                              ? _adRequestStatusById[adId]
+                                              : null;
+                                          final canPayNow = liveStatus == null ||
+                                              liveStatus ==
+                                                  'Waiting for Demo Payment' ||
+                                              liveStatus == 'Payment Rejected';
+                                          if (!canPayNow) {
+                                            final isActive = liveStatus == 'Active';
+                                            final badgeColor = isActive
+                                                ? Colors.green.shade700
+                                                : liveStatus == 'Expired'
+                                                    ? Colors.grey.shade700
+                                                    : Colors.purple.shade700;
+                                            return Container(
+                                              width: double.infinity,
+                                              padding: const EdgeInsets.symmetric(
+                                                horizontal: 10,
+                                                vertical: 8,
+                                              ),
+                                              decoration: BoxDecoration(
+                                                color: badgeColor.withValues(alpha: 0.1),
+                                                borderRadius: BorderRadius.circular(8),
+                                                border: Border.all(
+                                                  color: badgeColor.withValues(alpha: 0.3),
+                                                ),
+                                              ),
+                                              child: Text(
+                                                'Status: $liveStatus',
+                                                style: TextStyle(
+                                                  fontSize: 12.5,
+                                                  fontWeight: FontWeight.w700,
+                                                  color: badgeColor,
+                                                ),
+                                              ),
+                                            );
+                                          }
+                                          return SizedBox(
+                                            width: double.infinity,
+                                            child: ElevatedButton.icon(
+                                              onPressed: processingRequestId == null
+                                                  ? () => _submitDemoPaymentForAd(
+                                                        notification,
+                                                      )
+                                                  : null,
+                                              icon: const Icon(
+                                                Icons.payments_outlined,
+                                                size: 18,
+                                              ),
+                                              style: ElevatedButton.styleFrom(
+                                                backgroundColor:
+                                                    const Color(0xFF1565C0),
+                                                foregroundColor: Colors.white,
+                                              ),
+                                              label: Text(
+                                                (liveStatus ??
+                                                            notification[
+                                                                'notification_type']) ==
+                                                        'Payment Rejected' ||
+                                                    (notification['notification_type'] ??
+                                                                '')
+                                                            .toString() ==
+                                                        'AdPaymentRejected'
+                                                    ? 'Resubmit Payment Confirmation'
+                                                    : 'Submit Payment Confirmation',
+                                              ),
+                                            ),
+                                          );
+                                        },
+                                      ),
+                                    ],
                                     if (isSharedService) ...[
                                       const SizedBox(height: 10),
                                       Builder(
@@ -1776,10 +1975,12 @@ class _ProviderNotificationsState extends State<ProviderNotifications> {
                                     ],
                                     if (isFriendRequest) ...[
                                       const SizedBox(height: 10),
-                                      if ((notification['friend_request_status'] ?? 'Pending')
-                                              .toString()
-                                              .toLowerCase() ==
-                                          'pending')
+                                      if ((int.tryParse((notification['friend_request_id'] ?? '').toString()) ?? 0) > 0 &&
+                                          (notification['friend_request_status'] ?? '')
+                                                  .toString()
+                                                  .trim()
+                                                  .toLowerCase() ==
+                                              'pending')
                                         Row(
                                           children: [
                                             Expanded(

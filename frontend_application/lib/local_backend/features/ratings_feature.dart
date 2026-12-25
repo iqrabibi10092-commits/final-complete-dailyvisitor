@@ -26,12 +26,23 @@ class RatingsService {
     return n;
   }
 
+  static bool _parseIsPublic(dynamic raw, {bool fallback = true}) {
+    if (raw == null) return fallback;
+    if (raw is bool) return raw;
+    if (raw is num) return raw != 0;
+    final s = raw.toString().trim().toLowerCase();
+    if (s == '0' || s == 'false' || s == 'private' || s == 'no') return false;
+    if (s == '1' || s == 'true' || s == 'public' || s == 'yes') return true;
+    return fallback;
+  }
+
   static Map<String, dynamic>? formatRatingRow(Map<String, dynamic>? row) {
     if (row == null) return null;
     final rawDate = row['delivery_date']?.toString();
     final cleanDate = (rawDate != null && rawDate.length >= 10)
         ? rawDate.substring(0, 10)
         : rawDate;
+    final isPublic = _parseIsPublic(row['is_public'], fallback: true);
     return {
       'rating_id': row['rating_id'],
       'attendance_id': row['attendance_id'],
@@ -45,6 +56,7 @@ class RatingsService {
       'delivery_date': cleanDate,
       'stars': (row['stars'] as num).toInt(),
       'comment': row['comment'],
+      'is_public': isPublic,
       'created_at': row['created_at']?.toString(),
       'updated_at': row['updated_at']?.toString(),
     };
@@ -56,6 +68,7 @@ class RatingsService {
     required int raterUserId,
     required dynamic stars,
     dynamic comment,
+    dynamic isPublic,
   }) {
     final parsedStars = _parseStars(stars);
     if (parsedStars == null) {
@@ -124,19 +137,45 @@ class RatingsService {
 
     final residentId = (att['resident_id'] as num).toInt();
     final providerUserId = (att['provider_user_id'] as num).toInt();
+    final deliveryDate = (att['delivery_date'] ?? '').toString();
+    final requestId = (att['request_id'] as num).toInt();
+
+    // If a resident-to-resident sharing arrangement was Accepted for this exact
+    // delivery date, the actual recipient (R2) is the resident who received the
+    // delivery and is eligible to rate the provider; R1 is not.
+    final sharedRows = db.select(
+      '''
+      SELECT rna.recipient_user_id
+      FROM ResidentNeighbourArrangements rna
+      INNER JOIN Users u_req ON rna.requester_user_id = u_req.user_id
+      WHERE rna.service_request_id = ?
+        AND substr(rna.service_date, 1, 10) = ?
+        AND rna.status = 'Accepted'
+        AND UPPER(u_req.role) = 'RESIDENT'
+      ORDER BY rna.arrangement_id DESC
+      LIMIT 1;
+      ''',
+      [requestId, deliveryDate],
+    );
+    final actualRecipientUserId = sharedRows.isNotEmpty
+        ? (sharedRows.first['recipient_user_id'] as num).toInt()
+        : residentId;
+
     late String raterRole;
     late int rateeUserId;
 
-    if (residentId == raterUserId) {
+    if (actualRecipientUserId == raterUserId) {
       raterRole = 'RESIDENT';
       rateeUserId = providerUserId;
     } else if (providerUserId == raterUserId) {
       raterRole = 'PROVIDER';
-      rateeUserId = residentId;
+      rateeUserId = actualRecipientUserId;
     } else {
-      return const LocalResponse(403, {
+      return LocalResponse(403, {
         'success': false,
-        'message': 'Unauthorized: You are not a participant in this delivery.',
+        'message': (residentId == raterUserId && actualRecipientUserId != residentId)
+            ? 'This shared delivery was received by another resident, so only the recipient can rate it.'
+            : 'Unauthorized: You are not a participant in this delivery.',
       });
     }
 
@@ -146,6 +185,8 @@ class RatingsService {
         'message': 'You cannot rate yourself.',
       });
     }
+
+    final isPublicFlag = _parseIsPublic(isPublic, fallback: true) ? 1 : 0;
 
     final dupRes = db.select(
       'SELECT * FROM DeliveryRatings WHERE attendance_id = ? AND rater_user_id = ? LIMIT 1;',
@@ -159,18 +200,18 @@ class RatingsService {
         final updRes = db.select(
           '''
           UPDATE DeliveryRatings
-          SET stars = ?, comment = ?, updated_at = ?
+          SET stars = ?, comment = ?, is_public = ?, updated_at = ?
           WHERE rating_id = ?
           RETURNING *;
           ''',
-          [parsedStars, cleanComment, nowIso, existingMap['rating_id']],
+          [parsedStars, cleanComment, isPublicFlag, nowIso, existingMap['rating_id']],
         );
         final saved = formatRatingRow({
           ...Map<String, dynamic>.from(updRes.first),
           'service_name': att['service_name'],
           'delivery_date': att['delivery_date'],
         });
-        final summary = getUserReputation(db, rateeUserId);
+        final summary = getUserReputation(db, rateeUserId, viewerUserId: raterUserId);
         return LocalResponse(200, {
           'success': true,
           'message': 'Rating submitted successfully.',
@@ -191,8 +232,8 @@ class RatingsService {
     final insRes = db.select(
       '''
       INSERT INTO DeliveryRatings (
-        attendance_id, request_id, rater_user_id, ratee_user_id, rater_role, stars, comment, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        attendance_id, request_id, rater_user_id, ratee_user_id, rater_role, stars, comment, is_public, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       RETURNING *;
       ''',
       [
@@ -203,6 +244,7 @@ class RatingsService {
         raterRole,
         parsedStars,
         cleanComment,
+        isPublicFlag,
         nowIso,
         nowIso,
       ],
@@ -214,7 +256,7 @@ class RatingsService {
       'delivery_date': att['delivery_date'],
     });
 
-    final summary = getUserReputation(db, rateeUserId);
+    final summary = getUserReputation(db, rateeUserId, viewerUserId: raterUserId);
     return LocalResponse(201, {
       'success': true,
       'message': 'Rating submitted successfully.',
@@ -229,6 +271,7 @@ class RatingsService {
     required int raterUserId,
     required dynamic stars,
     dynamic comment,
+    dynamic isPublic,
   }) {
     final parsedStars = _parseStars(stars);
     if (parsedStars == null) {
@@ -265,19 +308,26 @@ class RatingsService {
       });
     }
 
+    final existingIsPublic = _parseIsPublic(existing['is_public'], fallback: true);
+    final updatedIsPublic =
+        _parseIsPublic(isPublic, fallback: existingIsPublic) ? 1 : 0;
     final nowIso = DateTime.now().toUtc().toIso8601String();
     final updRes = db.select(
       '''
       UPDATE DeliveryRatings
-      SET stars = ?, comment = ?, updated_at = ?
+      SET stars = ?, comment = ?, is_public = ?, updated_at = ?
       WHERE rating_id = ?
       RETURNING *;
       ''',
-      [parsedStars, cleanComment, nowIso, ratingId],
+      [parsedStars, cleanComment, updatedIsPublic, nowIso, ratingId],
     );
 
     final updated = formatRatingRow(Map<String, dynamic>.from(updRes.first));
-    final summary = getUserReputation(db, (existing['ratee_user_id'] as num).toInt());
+    final summary = getUserReputation(
+      db,
+      (existing['ratee_user_id'] as num).toInt(),
+      viewerUserId: raterUserId,
+    );
 
     return LocalResponse(200, {
       'success': true,
@@ -357,7 +407,11 @@ class RatingsService {
     });
   }
 
-  static LocalResponse getUserReputation(Database db, int targetUserId) {
+  static LocalResponse getUserReputation(
+    Database db,
+    int targetUserId, {
+    int? viewerUserId,
+  }) {
     final userRes = db.select(
       'SELECT user_id, user_name, role, user_image FROM Users WHERE user_id = ? LIMIT 1;',
       [targetUserId],
@@ -392,6 +446,11 @@ class RatingsService {
         ? (agg['average_rating'] as num).toDouble()
         : 0.0;
 
+    final isRecipientViewer =
+        viewerUserId != null && viewerUserId == targetUserId;
+
+    // Written reviews enforce Public/Private visibility while numerical
+    // aggregates above always use ALL eligible DeliveryRatings.stars.
     final reviewsRes = db.select(
       '''
       SELECT
@@ -401,16 +460,24 @@ class RatingsService {
       INNER JOIN Users u ON dr.rater_user_id = u.user_id
       INNER JOIN DeliveryAttendances da ON dr.attendance_id = da.attendance_id
       WHERE dr.ratee_user_id = ?
+        AND (
+          dr.is_public = 1
+          OR ? = 1
+          OR dr.rater_user_id = ?
+        )
       ORDER BY dr.updated_at DESC, dr.rating_id DESC;
       ''',
-      [targetUserId],
+      [targetUserId, isRecipientViewer ? 1 : 0, viewerUserId ?? -1],
     );
 
+    // Operational termination `reason` is ALWAYS private to the two parties
+    // (recipient & initiator). Public profile views only receive public
+    // optional feedback comments (with `reason` omitted/null).
     final termRes = db.select(
       '''
       SELECT
         t.termination_id, t.request_id, t.initiator_user_id, t.initiator_role,
-        t.reason, t.comment, t.status, substr(t.paused_from_date, 1, 10) AS paused_from_date,
+        t.reason, t.comment, t.is_public, t.status, substr(t.paused_from_date, 1, 10) AS paused_from_date,
         t.created_at, t.responded_at,
         u_init.user_name AS initiator_name, u_init.user_image AS initiator_image,
         COALESCE(sub.name, sub.service_name, 'Service') AS service_name
@@ -418,10 +485,16 @@ class RatingsService {
       INNER JOIN Users u_init ON t.initiator_user_id = u_init.user_id
       INNER JOIN ServiceRequests sr ON t.request_id = sr.request_id
       LEFT JOIN SubService sub ON sr.sub_service_id = sub.Id
-      WHERE t.recipient_user_id = ? AND t.status = 'Approved'
+      WHERE t.recipient_user_id = ?
+        AND t.status = 'Approved'
+        AND (
+          (t.is_public = 1 AND t.comment IS NOT NULL AND LENGTH(TRIM(t.comment)) > 0)
+          OR ? = 1
+          OR t.initiator_user_id = ?
+        )
       ORDER BY t.responded_at DESC, t.created_at DESC;
       ''',
-      [targetUserId],
+      [targetUserId, isRecipientViewer ? 1 : 0, viewerUserId ?? -1],
     );
 
     return LocalResponse(200, {
@@ -447,21 +520,30 @@ class RatingsService {
           .map((r) => formatRatingRow(Map<String, dynamic>.from(r))!)
           .toList(),
       'discontinuation_feedback': termRes
-          .map((t) => {
-                'termination_id': t['termination_id'],
-                'request_id': t['request_id'],
-                'initiator_user_id': t['initiator_user_id'],
-                'initiator_role': t['initiator_role'],
-                'initiator_name': t['initiator_name'],
-                'initiator_image': t['initiator_image'],
-                'service_name': t['service_name'],
-                'reason': t['reason'],
-                'comment': t['comment'],
-                'status': t['status'],
-                'paused_from_date': t['paused_from_date'],
-                'created_at': t['created_at']?.toString(),
-                'responded_at': t['responded_at']?.toString(),
-              })
+          .map((t) {
+            final initiatorUid = (t['initiator_user_id'] as num?)?.toInt();
+            final canSeeOperationalReason =
+                isRecipientViewer ||
+                (viewerUserId != null && viewerUserId == initiatorUid);
+            final isPublic = _parseIsPublic(t['is_public'], fallback: true);
+            return {
+              'termination_id': t['termination_id'],
+              'request_id': t['request_id'],
+              'initiator_user_id': initiatorUid,
+              'initiator_role': t['initiator_role'],
+              'initiator_name': t['initiator_name'],
+              'initiator_image': t['initiator_image'],
+              'service_name': t['service_name'],
+              'reason': canSeeOperationalReason ? t['reason'] : null,
+              'comment': t['comment'],
+              'feedback': t['comment'],
+              'is_public': isPublic,
+              'status': t['status'],
+              'paused_from_date': t['paused_from_date'],
+              'created_at': t['created_at']?.toString(),
+              'responded_at': t['responded_at']?.toString(),
+            };
+          })
           .toList(),
     });
   }
@@ -503,6 +585,7 @@ class RatingsHandler {
       raterUserId: raterUserId,
       stars: body['stars'],
       comment: body['comment'],
+      isPublic: body['is_public'],
     );
   }
 
@@ -531,6 +614,7 @@ class RatingsHandler {
       raterUserId: raterUserId,
       stars: body['stars'],
       comment: body['comment'],
+      isPublic: body['is_public'],
     );
   }
 
@@ -560,13 +644,23 @@ class RatingsHandler {
     );
   }
 
-  static LocalResponse getUserReputation(Database db, int targetUserId) {
+  static LocalResponse getUserReputation(
+    Database db,
+    int targetUserId, {
+    Map<String, String> headers = const {},
+    Map<String, String> query = const {},
+  }) {
     if (targetUserId <= 0) {
       return const LocalResponse(400, {
         'success': false,
         'message': 'Valid userId is required.',
       });
     }
-    return RatingsService.getUserReputation(db, targetUserId);
+    final viewerUserId = _extractUserId(headers: headers, query: query);
+    return RatingsService.getUserReputation(
+      db,
+      targetUserId,
+      viewerUserId: viewerUserId,
+    );
   }
 }

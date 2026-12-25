@@ -1,9 +1,10 @@
-﻿import 'dart:convert';
+import 'dart:convert';
 
 import 'package:sqlite3/sqlite3.dart';
 
 import '../api_router.dart';
 import '../features/attendance_tracking_feature.dart';
+import '../features/price_revisions_feature.dart';
 import '../features/ratings_feature.dart';
 import '../features/temporary_pause_rules.dart';
 import '../helpers/app_helpers.dart';
@@ -163,7 +164,20 @@ class AttendanceHandler {
         } else {
           final pricing = AttendanceService.extractDeliveryQuantityAndRate(srRow, dateStr);
           final qty = pricing['quantity'] as double;
-          final unitPrice = pricing['unitPrice'] as double;
+          final resolvedOfferingId = PriceRevisionsHandler.resolveOfferingId(
+                db,
+                providerIdOrUserId: srRow['provider_id'],
+                subServiceId: srRow['sub_service_id'],
+              ) ??
+              0;
+          final revisedPrice = resolvedOfferingId > 0
+              ? PriceRevisionsHandler.resolveEffectivePriceForDate(
+                  db,
+                  providerOfferingId: resolvedOfferingId,
+                  dateStr: dateStr,
+                )
+              : null;
+          final unitPrice = revisedPrice ?? (pricing['unitPrice'] as double);
           entry = {
             'attendance_id': null,
             'request_id': srRow['request_id'],
@@ -274,6 +288,11 @@ class AttendanceHandler {
       providerUserId: effectiveProviderId,
       reason: body['reason']?.toString(),
       deadlineSeconds: deadlineSec,
+      deliverAsAlternative: body['deliver_as_alternative'] == true,
+      alternativeSuggestionId: int.tryParse(
+        (body['alternative_suggestion_id'] ?? '').toString(),
+      ),
+      deliveredProductName: body['delivered_product_name']?.toString(),
     );
 
     return LocalResponse(result['statusCode'] as int, {

@@ -292,6 +292,10 @@ class _UserReputationSheetState extends State<UserReputationSheet> {
                             ..._reviews.map((rev) {
                               final stars = int.tryParse(rev['stars']?.toString() ?? '0') ?? 0;
                               final comment = (rev['comment'] ?? '').toString().trim();
+                              final isPrivate = rev['is_public'] == false ||
+                                  rev['is_public'] == 0 ||
+                                  rev['is_public']?.toString().toLowerCase() == 'false' ||
+                                  rev['is_public']?.toString() == '0';
                               return Card(
                                 margin: const EdgeInsets.only(bottom: 8),
                                 child: ListTile(
@@ -308,6 +312,27 @@ class _UserReputationSheetState extends State<UserReputationSheet> {
                                           style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 13.5),
                                         ),
                                       ),
+                                      if (isPrivate) ...[
+                                        Container(
+                                          margin: const EdgeInsets.only(right: 6),
+                                          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                                          decoration: BoxDecoration(
+                                            color: Colors.grey.shade200,
+                                            borderRadius: BorderRadius.circular(8),
+                                          ),
+                                          child: Row(
+                                            mainAxisSize: MainAxisSize.min,
+                                            children: [
+                                              Icon(Icons.lock_outline, size: 11, color: Colors.grey.shade700),
+                                              const SizedBox(width: 2),
+                                              Text(
+                                                'Private',
+                                                style: TextStyle(fontSize: 10, color: Colors.grey.shade800, fontWeight: FontWeight.w600),
+                                              ),
+                                            ],
+                                          ),
+                                        ),
+                                      ],
                                       Icon(Icons.star_rounded, size: 15, color: Colors.amber.shade700),
                                       const SizedBox(width: 2),
                                       Text('$stars', style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13)),
@@ -352,6 +377,11 @@ class _UserReputationSheetState extends State<UserReputationSheet> {
                           else
                             ..._discontinuations.map((d) {
                               final comment = (d['comment'] ?? '').toString().trim();
+                              final reason = (d['reason'] ?? '').toString().trim();
+                              final isPrivate = d['is_public'] == false ||
+                                  d['is_public'] == 0 ||
+                                  d['is_public']?.toString().toLowerCase() == 'false' ||
+                                  d['is_public']?.toString() == '0';
                               return Card(
                                 color: Colors.red.shade50,
                                 margin: const EdgeInsets.only(bottom: 8),
@@ -374,17 +404,43 @@ class _UserReputationSheetState extends State<UserReputationSheet> {
                                               ),
                                             ),
                                           ),
+                                          if (isPrivate)
+                                            Container(
+                                              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                                              decoration: BoxDecoration(
+                                                color: Colors.white,
+                                                borderRadius: BorderRadius.circular(8),
+                                                border: Border.all(color: Colors.red.shade200),
+                                              ),
+                                              child: Row(
+                                                mainAxisSize: MainAxisSize.min,
+                                                children: [
+                                                  Icon(Icons.lock_outline, size: 11, color: Colors.red.shade800),
+                                                  const SizedBox(width: 2),
+                                                  Text(
+                                                    'Private',
+                                                    style: TextStyle(fontSize: 10, color: Colors.red.shade800, fontWeight: FontWeight.w600),
+                                                  ),
+                                                ],
+                                              ),
+                                            ),
                                         ],
                                       ),
-                                      const SizedBox(height: 6),
-                                      Text(
-                                        'Reason: ${d['reason'] ?? ''}',
-                                        style: const TextStyle(fontWeight: FontWeight.w500, fontSize: 13),
-                                      ),
+                                      if (reason.isNotEmpty) ...[
+                                        const SizedBox(height: 6),
+                                        Text(
+                                          'Termination Reason (private): $reason',
+                                          style: TextStyle(
+                                            fontWeight: FontWeight.w500,
+                                            fontSize: 12.5,
+                                            color: Colors.grey.shade800,
+                                          ),
+                                        ),
+                                      ],
                                       if (comment.isNotEmpty) ...[
                                         const SizedBox(height: 4),
                                         Text(
-                                          'Comment: $comment',
+                                          'Feedback: $comment',
                                           style: const TextStyle(fontSize: 12.5),
                                         ),
                                       ],

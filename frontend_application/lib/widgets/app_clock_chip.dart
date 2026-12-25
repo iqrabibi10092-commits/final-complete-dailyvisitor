@@ -91,14 +91,18 @@ class _AppClockChipState extends State<AppClockChip> {
               children: [
                 Icon(Icons.schedule, color: fgColor, size: 15),
                 const SizedBox(width: 6),
-                Text(
-                  isLight
-                      ? 'App Clock: ${_formatCompact(now)}'
-                      : _formatCompact(now),
-                  style: TextStyle(
-                    color: fgColor,
-                    fontSize: 12,
-                    fontWeight: FontWeight.w600,
+                Flexible(
+                  child: Text(
+                    isLight
+                        ? 'App Clock: ${_formatCompact(now)}'
+                        : _formatCompact(now),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      color: fgColor,
+                      fontSize: 12,
+                      fontWeight: FontWeight.w600,
+                    ),
                   ),
                 ),
                 if (isLight) ...[

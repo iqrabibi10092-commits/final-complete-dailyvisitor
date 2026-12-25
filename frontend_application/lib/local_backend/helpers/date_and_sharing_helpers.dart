@@ -249,6 +249,91 @@ class AlternateAssignmentHelper {
     return int.tryParse(v.toString());
   }
 
+  /// Parses a quantity string such as `"5"`, `"5 KG"`, `"2.5 liter"` into
+  /// numeric value and optional unit. Returns `null` if no valid positive number.
+  static ({double value, String unit})? parsePositiveQuantity(dynamic raw) {
+    final text = (raw ?? '').toString().trim();
+    if (text.isEmpty) return null;
+    final m = RegExp(r'^(\d+(?:\.\d+)?)\s*(.*)$').firstMatch(text);
+    if (m == null) return null;
+    final val = double.tryParse(m.group(1)!);
+    if (val == null || val <= 0) return null;
+    return (value: val, unit: (m.group(2) ?? '').trim());
+  }
+
+  /// Returns all accepted resident-to-resident Split Service entries matching
+  /// [dateStr], keeping each alternate household's quantity and details separate.
+  static List<Map<String, dynamic>> resolveAllSplitRecipientsForDate(
+    dynamic parsedSelectedDays,
+    String? dateStr,
+  ) {
+    final results = <Map<String, dynamic>>[];
+    if (parsedSelectedDays is! Map || dateStr == null || dateStr.isEmpty) {
+      return results;
+    }
+    final cleanDate = dateStr.length >= 10 ? dateStr.substring(0, 10) : dateStr;
+    final shared = parsedSelectedDays['shared_arrangements'];
+    if (shared is! Map) return results;
+
+    for (final entry in shared.values) {
+      if (entry is! Map) continue;
+      if (entry['is_split_service'] != true) continue;
+      final entryStatus = (entry['status'] ?? '').toString().trim().toLowerCase();
+      if (entryStatus != 'accepted') continue;
+      final reqRole =
+          (entry['requester_role'] ?? '').toString().trim().toUpperCase();
+      final recRole =
+          (entry['recipient_role'] ?? '').toString().trim().toUpperCase();
+      if (reqRole == 'PROVIDER' || recRole == 'PROVIDER') continue;
+
+      final recUid = _asInt(entry['recipient_user_id']);
+      if (recUid == null || recUid <= 0) continue;
+
+      final rawD = entry['service_date']?.toString();
+      final entryDate =
+          rawD != null && rawD.length >= 10 ? rawD.substring(0, 10) : rawD;
+      bool matchesDate = entryDate == cleanDate;
+      if (!matchesDate && entry['selected_dates'] is List) {
+        final selDates = (entry['selected_dates'] as List)
+            .map((d) => d.toString().trim())
+            .where((s) => s.length >= 10)
+            .map((s) => s.substring(0, 10))
+            .toSet();
+        if (selDates.contains(cleanDate)) {
+          matchesDate = true;
+        }
+      }
+      if (!matchesDate &&
+          entry['selected_dates'] == null &&
+          entryDate != null &&
+          cleanDate.compareTo(entryDate) >= 0 &&
+          entry['selected_days'] is List) {
+        final targetWeekday =
+            GeoHelper.getDayNameFromDateString(cleanDate).toLowerCase();
+        final selDays = (entry['selected_days'] as List)
+            .map((d) => d.toString().trim().toLowerCase())
+            .where((d) => d.isNotEmpty)
+            .toList();
+        if (targetWeekday.isNotEmpty && selDays.contains(targetWeekday)) {
+          matchesDate = true;
+        }
+      }
+
+      if (matchesDate) {
+        results.add(Map<String, dynamic>.from(entry));
+      }
+    }
+    return results;
+  }
+
+  static bool isSplitServiceActiveForDate(
+    dynamic parsedSelectedDays,
+    String? dateStr,
+  ) {
+    return resolveAllSplitRecipientsForDate(parsedSelectedDays, dateStr)
+        .isNotEmpty;
+  }
+
   static AlternateAssignmentInfo resolveAlternateAssignmentForDate(
     dynamic parsedSelectedDays,
     String? dateStr,

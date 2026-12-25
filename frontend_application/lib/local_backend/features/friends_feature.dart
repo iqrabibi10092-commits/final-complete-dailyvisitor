@@ -375,8 +375,10 @@ class FriendsHandler {
     );
 
     final friends = <Map<String, dynamic>>[];
+    final seenFriendIds = <int>{};
     for (final r in rows) {
       final friendUserId = (r['user_id'] as num).toInt();
+      if (!seenFriendIds.add(friendUserId)) continue;
       String? matchedCategory;
       if (effectiveRole == 'PROVIDER' && myCategories.isNotEmpty) {
         final candidateCats = _getUserCategories(db, friendUserId);
@@ -540,30 +542,69 @@ class FriendsHandler {
 
     final newStatus =
         (action == 'accept' || action == 'accepted') ? 'Accepted' : 'Rejected';
-    final rows = db.select(
-      '''
-      SELECT friend_request_id, requester_user_id, recipient_user_id
-      FROM ResidentFriendRequests
-      WHERE friend_request_id = ?
-      LIMIT 1;
-      ''',
-      [friendId],
-    );
-    if (rows.isEmpty) {
-      return const LocalResponse(404, {
-        'success': false,
-        'message': 'Friend request not found',
-      });
-    }
-
-    final row = rows.first;
+    final callerUserId = int.tryParse((body['user_id'] ?? '').toString());
     final nowIso = AppClockHelper.getAppNowIso(db);
 
+    int earlyStatus = 200;
+    Map<String, dynamic>? earlyBody;
+
     LocalDatabaseManager.instance.runInTransaction((txDb) {
+      final rows = txDb.select(
+        '''
+        SELECT f.friend_request_id, f.requester_user_id, f.recipient_user_id, f.status,
+               u_rec.user_name AS recipient_name
+        FROM ResidentFriendRequests f
+        LEFT JOIN Users u_rec ON u_rec.user_id = f.recipient_user_id
+        WHERE f.friend_request_id = ?
+        LIMIT 1;
+        ''',
+        [friendId],
+      );
+      if (rows.isEmpty) {
+        earlyStatus = 404;
+        earlyBody = {
+          'success': false,
+          'message': 'Friend request not found',
+        };
+        return;
+      }
+
+      final row = rows.first;
+      final recipientId = (row['recipient_user_id'] as num).toInt();
+      if (callerUserId != null && callerUserId > 0 && callerUserId != recipientId) {
+        earlyStatus = 403;
+        earlyBody = {
+          'success': false,
+          'message': 'Unauthorized: Only the intended recipient can respond to this friend request.',
+        };
+        return;
+      }
+
+      final currentStatus = (row['status'] ?? '').toString().trim();
+      if (currentStatus.toLowerCase() != 'pending') {
+        earlyStatus = 409;
+        earlyBody = {
+          'success': false,
+          'status': currentStatus,
+          'message':
+              'This friend request has already been ${currentStatus.toLowerCase()}.',
+        };
+        return;
+      }
+
       txDb.execute(
-        'UPDATE ResidentFriendRequests SET status = ?, responded_at = ? WHERE friend_request_id = ?;',
+        "UPDATE ResidentFriendRequests SET status = ?, responded_at = ? WHERE friend_request_id = ? AND LOWER(status) = 'pending';",
         [newStatus, nowIso, friendId],
       );
+      if (txDb.updatedRows != 1) {
+        earlyStatus = 409;
+        earlyBody = {
+          'success': false,
+          'message': 'This friend request has already been processed.',
+        };
+        return;
+      }
+
       txDb.execute(
         '''
         UPDATE Notifications
@@ -574,8 +615,15 @@ class FriendsHandler {
             OR (friend_request_id IS NULL AND user_id = ? AND sender_user_id = ?)
           );
         ''',
-        [friendId, row['recipient_user_id'], row['requester_user_id']],
+        [friendId, recipientId, row['requester_user_id']],
       );
+      final recipientName = (row['recipient_name'] ?? 'Your friend').toString().trim();
+      final notifTitle = newStatus == 'Accepted'
+          ? 'Friend Request Accepted'
+          : 'Friend Request Declined';
+      final notifMessage = newStatus == 'Accepted'
+          ? '$recipientName accepted your friend request.'
+          : '$recipientName declined your friend request.';
       txDb.execute(
         '''
         INSERT INTO Notifications (
@@ -586,13 +634,17 @@ class FriendsHandler {
           row['requester_user_id'],
           friendId,
           newStatus == 'Accepted' ? 'FriendAccepted' : 'RequestRejected',
-          newStatus == 'Accepted' ? 'Friend Request Accepted' : 'Friend Request Declined',
-          'Your friend request was ${newStatus.toLowerCase()}.',
+          notifTitle,
+          notifMessage,
           nowIso,
-          row['recipient_user_id'],
+          recipientId,
         ],
       );
     });
+
+    if (earlyBody != null) {
+      return LocalResponse(earlyStatus, earlyBody!);
+    }
 
     return LocalResponse(200, {
       'success': true,
@@ -601,6 +653,383 @@ class FriendsHandler {
       'status': newStatus,
       'message': 'Friend request $newStatus',
     });
+  }
+
+  /// Splits an original Resident service quantity between EXACTLY two accepted
+  /// Alternates. Preserves all existing location, date, schedule, and timing
+  /// information. Sends ONLY an OK confirmation to the original Resident, and
+  /// sends each Alternate ONLY their own allocated quantity and delivery info.
+  static LocalResponse splitService(Database db, Map<String, dynamic> body) {
+    final requestId = int.tryParse(
+      (body['request_id'] ?? body['service_request_id'] ?? '').toString(),
+    );
+    final ownerUserId = int.tryParse(
+      (body['owner_user_id'] ?? body['requester_user_id'] ?? body['user_id'] ?? '')
+          .toString(),
+    );
+    final serviceDate = JsonScheduleHelper.formatSqlDate(
+      body['service_date'] ?? body['date'],
+    );
+    final shiftTitle = (body['shift_title'] ?? '').toString().trim();
+    final instructions = (body['instructions'] ?? '').toString().trim();
+    final deliveryAddress = (body['delivery_address'] ?? '').toString().trim();
+    final rawSelectedDates = body['selected_dates'];
+    final normalizedSelectedDates = rawSelectedDates is List
+        ? rawSelectedDates
+            .map((e) => JsonScheduleHelper.formatSqlDate(e))
+            .whereType<String>()
+            .toSet()
+            .toList()
+        : <String>[];
+    if (serviceDate != null &&
+        normalizedSelectedDates.isNotEmpty &&
+        !normalizedSelectedDates.contains(serviceDate)) {
+      normalizedSelectedDates.insert(0, serviceDate);
+    }
+    final rawSelectedDays = body['selected_days'];
+    final normalizedSelectedDays = rawSelectedDays is List
+        ? rawSelectedDays
+            .map((e) => e.toString().trim())
+            .where((e) => e.isNotEmpty)
+            .toList()
+        : <String>[];
+
+    final rawAllocations = body['allocations'];
+    if (requestId == null ||
+        ownerUserId == null ||
+        serviceDate == null ||
+        rawAllocations is! List ||
+        rawAllocations.length != 2) {
+      return const LocalResponse(400, {
+        'success': false,
+        'message':
+            'Split Service requires request_id, owner_user_id, service_date, and exactly 2 alternate allocations.',
+      });
+    }
+
+    final a1Raw = rawAllocations[0];
+    final a2Raw = rawAllocations[1];
+    if (a1Raw is! Map || a2Raw is! Map) {
+      return const LocalResponse(400, {
+        'success': false,
+        'message': 'Each allocation must be an object with friend_user_id and quantity.',
+      });
+    }
+
+    final alt1Id = int.tryParse(
+      (a1Raw['friend_user_id'] ?? a1Raw['recipient_user_id'] ?? '').toString(),
+    );
+    final alt2Id = int.tryParse(
+      (a2Raw['friend_user_id'] ?? a2Raw['recipient_user_id'] ?? '').toString(),
+    );
+    if (alt1Id == null || alt2Id == null || alt1Id <= 0 || alt2Id <= 0) {
+      return const LocalResponse(400, {
+        'success': false,
+        'message': 'Please select two valid Alternates.',
+      });
+    }
+    if (alt1Id == alt2Id) {
+      return const LocalResponse(400, {
+        'success': false,
+        'message': 'Please select two different Alternates.',
+      });
+    }
+    if (alt1Id == ownerUserId || alt2Id == ownerUserId) {
+      return const LocalResponse(400, {
+        'success': false,
+        'message': 'You cannot split a service with yourself.',
+      });
+    }
+
+    final q1Parsed = AlternateAssignmentHelper.parsePositiveQuantity(a1Raw['quantity']);
+    final q2Parsed = AlternateAssignmentHelper.parsePositiveQuantity(a2Raw['quantity']);
+    if (q1Parsed == null || q2Parsed == null) {
+      return const LocalResponse(400, {
+        'success': false,
+        'message': 'Both Alternate quantities must be valid positive numbers.',
+      });
+    }
+
+    final srRows = db.select(
+      '''
+      SELECT sr.request_id, sr.resident_id, sr.provider_id, sr.selected_days,
+             sr.price_unit, sr.service_price,
+             s.name AS service_name, s.unit AS subservice_unit,
+             u_res.user_name AS resident_name
+      FROM ServiceRequests sr
+      INNER JOIN SubService s ON sr.sub_service_id = s.Id
+      LEFT JOIN Users u_res ON sr.resident_id = u_res.user_id
+      WHERE sr.request_id = ?
+      LIMIT 1;
+      ''',
+      [requestId],
+    );
+    if (srRows.isEmpty) {
+      return const LocalResponse(404, {
+        'success': false,
+        'message': 'Service request not found.',
+      });
+    }
+    final sr = srRows.first;
+    if (sr['resident_id'] != ownerUserId) {
+      return const LocalResponse(403, {
+        'success': false,
+        'message': 'Unauthorized: You do not own this service request.',
+      });
+    }
+
+    // Verify both alternates are accepted friends of the original resident.
+    for (final fid in [alt1Id, alt2Id]) {
+      final friendCheck = db.select(
+        '''
+        SELECT friend_request_id
+        FROM ResidentFriendRequests
+        WHERE ((requester_user_id = ? AND recipient_user_id = ?)
+            OR (requester_user_id = ? AND recipient_user_id = ?))
+          AND status = 'Accepted'
+        LIMIT 1;
+        ''',
+        [ownerUserId, fid, fid, ownerUserId],
+      );
+      if (friendCheck.isEmpty) {
+        return const LocalResponse(403, {
+          'success': false,
+          'message': 'Both Alternates must be your accepted friends.',
+        });
+      }
+    }
+
+    // Determine original quantity from request body or ServiceRequests.selected_days.
+    final parsedMeta = JsonScheduleHelper.parseSelectedDaysSafe(sr['selected_days']);
+    dynamic rawOrigQty = body['original_quantity'] ?? body['quantity'];
+    if (rawOrigQty == null || rawOrigQty.toString().trim().isEmpty) {
+      final daysList = parsedMeta['days'];
+      if (daysList is List && daysList.isNotEmpty) {
+        final targetDay = GeoHelper.getDayNameFromDateString(serviceDate).toLowerCase();
+        Map? matchedDay;
+        for (final d in daysList) {
+          if (d is Map) {
+            final dName = (d['day_title'] ?? d['day'] ?? '').toString().trim().toLowerCase();
+            if (dName == targetDay) {
+              matchedDay = d;
+              break;
+            }
+          }
+        }
+        matchedDay ??= daysList.first is Map ? daysList.first as Map : null;
+        if (matchedDay != null && matchedDay['quantity'] != null) {
+          rawOrigQty = matchedDay['quantity'];
+        }
+      }
+    }
+    final origParsed = AlternateAssignmentHelper.parsePositiveQuantity(rawOrigQty);
+    if (origParsed == null) {
+      return const LocalResponse(400, {
+        'success': false,
+        'message': 'Could not determine the original service quantity.',
+      });
+    }
+
+    final sum = q1Parsed.value + q2Parsed.value;
+    if ((sum - origParsed.value).abs() > 0.0001) {
+      return LocalResponse(400, {
+        'success': false,
+        'message':
+            'Split quantities (${_fmtQty(q1Parsed.value)} + ${_fmtQty(q2Parsed.value)} = ${_fmtQty(sum)}) must equal the original service quantity (${_fmtQty(origParsed.value)}).',
+      });
+    }
+
+    final unit = origParsed.unit.isNotEmpty
+        ? origParsed.unit
+        : ((q1Parsed.unit.isNotEmpty
+                ? q1Parsed.unit
+                : (sr['price_unit'] ?? sr['subservice_unit'] ?? ''))
+            .toString()
+            .trim());
+    final qty1Str = unit.isNotEmpty ? '${_fmtQty(q1Parsed.value)} $unit' : _fmtQty(q1Parsed.value);
+    final qty2Str = unit.isNotEmpty ? '${_fmtQty(q2Parsed.value)} $unit' : _fmtQty(q2Parsed.value);
+    final origQtyStr = unit.isNotEmpty ? '${_fmtQty(origParsed.value)} $unit' : _fmtQty(origParsed.value);
+
+    // Check duplicate Pending/Accepted sharing conflicts on serviceDate for either alternate.
+    for (final fid in [alt1Id, alt2Id]) {
+      final dupCheck = db.select(
+        '''
+        SELECT arrangement_id, status
+        FROM ResidentNeighbourArrangements
+        WHERE service_request_id = ?
+          AND recipient_user_id = ?
+          AND substr(service_date, 1, 10) = ?
+          AND status IN ('Pending', 'Accepted')
+        LIMIT 1;
+        ''',
+        [requestId, fid, serviceDate],
+      );
+      if (dupCheck.isNotEmpty) {
+        final st = dupCheck.first['status'].toString().toLowerCase();
+        return LocalResponse(409, {
+          'success': false,
+          'message': 'An alternative request for one of the selected Alternates on $serviceDate is already $st.',
+        });
+      }
+    }
+
+    final senderName = (sr['resident_name'] ?? '').toString().trim().isNotEmpty
+        ? sr['resident_name'].toString().trim()
+        : 'Resident';
+    final serviceName = (sr['service_name'] ?? '').toString().trim().isNotEmpty
+        ? sr['service_name'].toString().trim()
+        : 'service';
+    final effectiveShift = shiftTitle.isNotEmpty ? shiftTitle : 'Morning Shift';
+    final datesForMsg = normalizedSelectedDates.isNotEmpty
+        ? normalizedSelectedDates
+        : <String>[serviceDate];
+    final formattedDates = AlternateAssignmentHelper.formatCalendarDates(datesForMsg);
+    final dateLabel = formattedDates.isNotEmpty ? formattedDates : serviceDate;
+    final nowIso = AppClockHelper.getAppNowIso(db);
+    final splitGroupId = 'split_${requestId}_${serviceDate}_${DateTime.now().millisecondsSinceEpoch}';
+
+    final txResult = LocalDatabaseManager.instance.runInTransaction((txDb) {
+      final altInfos = [
+        (id: alt1Id, qty: qty1Str, raw: a1Raw),
+        (id: alt2Id, qty: qty2Str, raw: a2Raw),
+      ];
+      final arrIds = <int>[];
+      final altNames = <String>[];
+      final sharedArrs = parsedMeta['shared_arrangements'] is Map
+          ? Map<String, dynamic>.from(parsedMeta['shared_arrangements'] as Map)
+          : <String, dynamic>{};
+
+      for (final alt in altInfos) {
+        final recRows = txDb.select(
+          'SELECT user_name, role FROM Users WHERE user_id = ? LIMIT 1;',
+          [alt.id],
+        );
+        final recName = recRows.isNotEmpty
+            ? (recRows.first['user_name'] ?? '').toString().trim()
+            : 'Alternate';
+        final recRole = recRows.isNotEmpty
+            ? (recRows.first['role'] ?? 'RESIDENT').toString().toUpperCase()
+            : 'RESIDENT';
+        final altAddress = (alt.raw['delivery_address'] ?? deliveryAddress)
+            .toString()
+            .trim();
+
+        final ins = txDb.select(
+          '''
+          INSERT INTO ResidentNeighbourArrangements (
+            requester_user_id, recipient_user_id, service_request_id, service_date, shift_title,
+            status, created_at
+          ) VALUES (?, ?, ?, ?, ?, 'Pending', ?)
+          RETURNING arrangement_id;
+          ''',
+          [
+            ownerUserId,
+            alt.id,
+            requestId,
+            serviceDate,
+            effectiveShift.length > 50
+                ? effectiveShift.substring(0, 50)
+                : effectiveShift,
+            nowIso,
+          ],
+        );
+        final arrId = ins.first['arrangement_id'] as int;
+        arrIds.add(arrId);
+        altNames.add(recName.isNotEmpty ? recName : 'Alternate');
+
+        sharedArrs[arrId.toString()] = {
+          'arrangement_id': arrId,
+          'is_split_service': true,
+          'split_group_id': splitGroupId,
+          'split_original_quantity': origQtyStr,
+          'requester_user_id': ownerUserId,
+          'requester_name': senderName,
+          'requester_role': 'RESIDENT',
+          'recipient_user_id': alt.id,
+          'recipient_name': recName,
+          'recipient_role': recRole,
+          'resident_name': senderName,
+          'selected_days': normalizedSelectedDays,
+          if (normalizedSelectedDates.isNotEmpty)
+            'selected_dates': normalizedSelectedDates,
+          'quantity': alt.qty,
+          'shift_title': effectiveShift,
+          'delivery_address': altAddress,
+          'instructions': instructions,
+          'service_date': serviceDate,
+          'status': 'Pending',
+          'created_at': nowIso,
+        };
+
+        // Alternate receives ONLY their OWN allocated quantity and delivery info.
+        txDb.execute(
+          '''
+          INSERT INTO Notifications (
+            user_id, request_id, notification_type, title, message, is_read, created_at, service_date, sender_user_id, related_notification_id
+          ) VALUES (?, ?, 'AlternativeProposed', 'Delivery Sharing Request', ?, 0, ?, ?, ?, ?);
+          ''',
+          [
+            alt.id,
+            requestId,
+            '$senderName wants you to receive ${alt.qty} of their $serviceName delivery on $dateLabel.',
+            nowIso,
+            serviceDate,
+            ownerUserId,
+            arrId,
+          ],
+        );
+      }
+
+      parsedMeta['shared_arrangements'] = sharedArrs;
+      txDb.execute(
+        'UPDATE ServiceRequests SET selected_days = ? WHERE request_id = ?;',
+        [jsonEncode(parsedMeta), requestId],
+      );
+
+      // Original Resident receives ONLY ONE OK/confirmation notification.
+      txDb.execute(
+        '''
+        INSERT INTO Notifications (
+          user_id, request_id, notification_type, title, message, is_read, created_at, service_date, sender_user_id, related_notification_id
+        ) VALUES (?, ?, 'AlternativeAssigned', 'Split Service Confirmed', ?, 0, ?, ?, ?, ?);
+        ''',
+        [
+          ownerUserId,
+          requestId,
+          'OK: Your $serviceName service ($origQtyStr) has been shared between ${altNames[0]} ($qty1Str) and ${altNames[1]} ($qty2Str) for $dateLabel.',
+          nowIso,
+          serviceDate,
+          ownerUserId,
+          arrIds.first,
+        ],
+      );
+
+      return {
+        'arrangement_ids': arrIds,
+        'split_group_id': splitGroupId,
+      };
+    });
+
+    return LocalResponse(201, {
+      'success': true,
+      'is_split_service': true,
+      'split_group_id': txResult['split_group_id'],
+      'arrangement_ids': txResult['arrangement_ids'],
+      'original_quantity': origQtyStr,
+      'allocations': [
+        {'friend_user_id': alt1Id, 'quantity': qty1Str},
+        {'friend_user_id': alt2Id, 'quantity': qty2Str},
+      ],
+      'status': 'Pending',
+      'message': 'Split service request sent to both Alternates.',
+    });
+  }
+
+  static String _fmtQty(double v) {
+    if ((v - v.roundToDouble()).abs() < 0.0001) {
+      return v.round().toString();
+    }
+    return v.toStringAsFixed(2).replaceFirst(RegExp(r'\.?0+$'), '');
   }
 
   static LocalResponse shareService(Database db, Map<String, dynamic> body) {
@@ -769,8 +1198,9 @@ class FriendsHandler {
       );
       final dateLabel =
           formattedDates.isNotEmpty ? formattedDates : 'the selected date(s)';
-      notifMsg =
-          '$origRes wants you to receive their $svcLabel delivery on $dateLabel.';
+      notifMsg = quantity.isNotEmpty
+          ? '$origRes wants you to receive their $svcLabel delivery ($quantity) on $dateLabel.'
+          : '$origRes wants you to receive their $svcLabel delivery on $dateLabel.';
     }
 
     final nowIso = AppClockHelper.getAppNowIso(db);
@@ -1054,24 +1484,47 @@ class FriendsHandler {
             : '$recRes has declined your request to receive your $svcLabel delivery on the selected date(s).';
       }
 
-      txDb.execute(
-        '''
-        INSERT INTO Notifications (
-          user_id, request_id, notification_type, title, message, is_read, created_at, service_date, sender_user_id, related_notification_id
-        ) VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?);
-        ''',
-        [
-          arr['owner_user_id'],
-          arr['request_id'],
-          notifType,
-          notifTitle,
-          notifMsg,
-          nowIso,
-          arr['service_date'],
-          arr['helper_friend_id'],
-          arrangementId,
-        ],
+      // Check whether this arrangement is part of a Split Service.
+      bool isSplitArrangement = false;
+      String? splitAllocQty;
+      final srMetaRows = txDb.select(
+        'SELECT selected_days FROM ServiceRequests WHERE request_id = ? LIMIT 1;',
+        [arr['request_id']],
       );
+      if (srMetaRows.isNotEmpty) {
+        final parsedSr = JsonScheduleHelper.parseSelectedDaysSafe(
+            srMetaRows.first['selected_days']);
+        final sharedMap = parsedSr['shared_arrangements'];
+        if (sharedMap is Map && sharedMap[arrangementId.toString()] is Map) {
+          final entry = sharedMap[arrangementId.toString()] as Map;
+          isSplitArrangement = entry['is_split_service'] == true;
+          splitAllocQty = entry['quantity']?.toString().trim();
+        }
+      }
+
+      // For normal Share Service, notify the owner as before.
+      // For Split Service, the original Resident receives ONLY the initial OK
+      // confirmation and must NOT receive per-alternate delivery updates.
+      if (!isSplitArrangement) {
+        txDb.execute(
+          '''
+          INSERT INTO Notifications (
+            user_id, request_id, notification_type, title, message, is_read, created_at, service_date, sender_user_id, related_notification_id
+          ) VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?);
+          ''',
+          [
+            arr['owner_user_id'],
+            arr['request_id'],
+            notifType,
+            notifTitle,
+            notifMsg,
+            nowIso,
+            arr['service_date'],
+            arr['helper_friend_id'],
+            arrangementId,
+          ],
+        );
+      }
 
       // Notify P1 when R2 accepts a resident-to-resident delivery sharing request.
       final provUserId = arr['provider_user_id'] as int?;
@@ -1107,6 +1560,9 @@ class FriendsHandler {
             AlternateAssignmentHelper.formatCalendarDates(targetDates);
         final dateLabel =
             formattedDates.isNotEmpty ? formattedDates : arr['service_date'].toString();
+        final provMsg = isSplitArrangement && splitAllocQty != null && splitAllocQty.isNotEmpty
+            ? '$r1Name split their $svcLabel delivery: deliver $splitAllocQty to $r2Name for $dateLabel.'
+            : '$r1Name has shared their $svcLabel delivery with $r2Name for $dateLabel.';
 
         txDb.execute(
           '''
@@ -1117,7 +1573,7 @@ class FriendsHandler {
           [
             provUserId,
             arr['request_id'],
-            '$r1Name has shared their $svcLabel delivery with $r2Name for $dateLabel.',
+            provMsg,
             nowIso,
             arr['service_date'],
             arr['owner_user_id'],

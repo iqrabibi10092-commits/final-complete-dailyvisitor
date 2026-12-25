@@ -2,9 +2,11 @@ import 'package:flutter/material.dart';
 
 import '../../models/resident_provider_model.dart';
 import '../../models/resident_service_model.dart';
+import '../../services/ad_feature_config.dart';
 import '../../services/api_service.dart';
 import '../../services/global.dart';
 import '../../widgets/profile_avatar.dart';
+import '../../widgets/promoted_service_card.dart';
 import '../../widgets/user_reputation_sheet.dart';
 
 typedef ResidentProviderSearchApiPost = Future<dynamic> Function(
@@ -31,6 +33,8 @@ class ResidentSearchProviders extends StatefulWidget {
 
 class _ResidentSearchProvidersState extends State<ResidentSearchProviders> {
   final List<ResidentProviderModel> providers = [];
+  List<Map<String, dynamic>> _promotedAds = [];
+  final Set<int> _countedAdIdsThisScreen = <int>{};
   bool isLoading = true;
   int? sendingProviderId;
 
@@ -41,6 +45,72 @@ class _ResidentSearchProvidersState extends State<ResidentSearchProviders> {
   void initState() {
     super.initState();
     search();
+    _loadPromotedAds();
+  }
+
+  Future<void> _loadPromotedAds() async {
+    if (!isAdsFeatureEnabled) {
+      if (mounted) setState(() => _promotedAds = []);
+      return;
+    }
+    final residentId = currentUser?.userId;
+    if (residentId == null) return;
+    try {
+      final res = await ApiService.get(
+        '/api/ads/eligible',
+        queryParameters: {
+          'resident_id': '$residentId',
+          if (widget.service.subserviceId > 0)
+            'subservice_id': '${widget.service.subserviceId}',
+        },
+      );
+      if (!mounted) return;
+      final list = res is Map && res['ads'] is List
+          ? (res['ads'] as List)
+              .whereType<Map>()
+              .map((e) => Map<String, dynamic>.from(e))
+              .toList()
+          : <Map<String, dynamic>>[];
+      setState(() => _promotedAds = list);
+    } catch (_) {
+      // Non-blocking
+    }
+  }
+
+  Future<void> _recordPromotedAdView(Map<String, dynamic> ad) async {
+    final adId = int.tryParse((ad['ad_request_id'] ?? '').toString());
+    final residentId = currentUser?.userId;
+    if (adId == null || residentId == null || !isAdsFeatureEnabled) return;
+    if (_countedAdIdsThisScreen.contains(adId)) return;
+    _countedAdIdsThisScreen.add(adId);
+    try {
+      await ApiService.post(
+        '/api/ads/requests/$adId/view',
+        body: {'resident_user_id': residentId},
+        headers: {'x-user-id': '$residentId'},
+      );
+    } catch (_) {}
+  }
+
+  void _onViewPromotedAd(Map<String, dynamic> ad) {
+    final targetProviderId =
+        int.tryParse((ad['provider_offering_id'] ?? ad['provider_id'] ?? '').toString());
+    final match = providers.where((p) => p.providerId == targetProviderId).toList();
+    if (match.isNotEmpty) {
+      final prov = match.first;
+      setState(() {
+        _searchController.text = prov.providerName;
+        _searchQuery = prov.providerName;
+      });
+      return;
+    }
+    final name = (ad['provider_name'] ?? '').toString();
+    if (name.isNotEmpty) {
+      setState(() {
+        _searchController.text = name;
+        _searchQuery = name;
+      });
+    }
   }
 
   @override
@@ -237,7 +307,6 @@ class _ResidentSearchProvidersState extends State<ResidentSearchProviders> {
           'service_type': widget.service.serviceType,
           'repeat_type': widget.service.repeatType,
           'schedule': widget.service.schedule,
-          'price': widget.service.price,
           'start_date': widget.serviceDate,
           if (widget.service.availabilityStartTime != null &&
               widget.service.availabilityStartTime!.isNotEmpty)
@@ -300,13 +369,30 @@ class _ResidentSearchProvidersState extends State<ResidentSearchProviders> {
                 : displayedProviders.isEmpty
                 ? _buildNoSearchResults()
                 : RefreshIndicator(
-                    onRefresh: search,
+                    onRefresh: () async {
+                      await search();
+                      await _loadPromotedAds();
+                    },
                     child: ListView.builder(
                       physics: const AlwaysScrollableScrollPhysics(),
                       padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
-                      itemCount: displayedProviders.length,
+                      itemCount: (isAdsFeatureEnabled ? _promotedAds.length : 0) +
+                          displayedProviders.length,
                       itemBuilder: (context, index) {
-                        return _buildProviderCard(displayedProviders[index]);
+                        final adCount =
+                            isAdsFeatureEnabled ? _promotedAds.length : 0;
+                        if (index < adCount) {
+                          final ad = _promotedAds[index];
+                          return PromotedServiceCard(
+                            key: ValueKey('search_ad_${ad['ad_request_id']}'),
+                            ad: ad,
+                            onBecameVisible: () => _recordPromotedAdView(ad),
+                            onViewService: () => _onViewPromotedAd(ad),
+                          );
+                        }
+                        return _buildProviderCard(
+                          displayedProviders[index - adCount],
+                        );
                       },
                     ),
                   ),
@@ -723,7 +809,7 @@ class _ResidentSearchProvidersState extends State<ResidentSearchProviders> {
                         Text(
                           provider.rating.isNotEmpty && provider.rating != '—'
                               ? provider.rating
-                              : 'Reviews',
+                              : 'No ratings yet',
                           style: TextStyle(
                             fontSize: 12,
                             fontWeight: FontWeight.bold,

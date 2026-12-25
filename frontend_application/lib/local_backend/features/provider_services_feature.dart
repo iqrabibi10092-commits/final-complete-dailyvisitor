@@ -1,7 +1,10 @@
+import 'dart:convert';
+
 import 'package:sqlite3/sqlite3.dart';
 
 import '../api_router.dart';
 import '../db_manager.dart';
+import '../features/price_revisions_feature.dart';
 import '../features/provider_proximity_feature.dart';
 import '../helpers/app_helpers.dart';
 import '../helpers/schedule_helpers.dart';
@@ -132,6 +135,8 @@ class ProviderHandler {
       });
     }
 
+    PriceRevisionsHandler.applyDuePriceRevisions(db);
+
     final rows = db.select(
       '''
       SELECT
@@ -253,6 +258,10 @@ class ProviderHandler {
           .toList();
 
       final isActive = r['is_active'] == 1 || r['is_active'] == true;
+      final upcomingRev =
+          PriceRevisionsHandler.getUpcomingRevisionForOffering(db, pid);
+      final latestAppliedRev =
+          PriceRevisionsHandler.getLatestAppliedRevisionForOffering(db, pid);
 
       return {
         'provider_id': pid,
@@ -266,6 +275,8 @@ class ProviderHandler {
         'unit': r['unit'],
         'unit_price': r['unit_price'],
         'service_price': r['unit_price'],
+        'upcoming_price_revision': upcomingRev,
+        'latest_applied_revision': latestAppliedRev,
         'service_radius_km': r['service_radius_km'] ?? 5,
         'is_active': isActive,
         'active_commitments': commitmentCounts[pid] ?? 0,
@@ -918,13 +929,410 @@ class ProviderHandler {
     });
   }
 
+  // ============================================================
+  // PROVIDER STOP / END SERVICE (ONE RESIDENT OR ALL RESIDENTS)
+  // ============================================================
+
+  static String _addOneDay(String ymd) {
+    final dt = DateTime.tryParse('${ymd}T00:00:00Z');
+    if (dt == null) return ymd;
+    final next = dt.add(const Duration(days: 1));
+    return '${next.year.toString().padLeft(4, '0')}-${next.month.toString().padLeft(2, '0')}-${next.day.toString().padLeft(2, '0')}';
+  }
+
+  static bool _isExtraRequest(Map<String, dynamic> parsed) {
+    return (parsed['request_kind'] ?? '').toString().trim().toLowerCase() ==
+        'extra';
+  }
+
+  static String _extractShiftSummary(Map<String, dynamic> parsed) {
+    final rawDays = parsed['days'];
+    if (rawDays is List && rawDays.isNotEmpty) {
+      final shifts = <String>{};
+      for (final d in rawDays) {
+        if (d is Map) {
+          final sh = (d['shift'] ?? d['shift_title'] ?? '').toString().trim();
+          if (sh.isNotEmpty) shifts.add(sh);
+        }
+      }
+      if (shifts.isNotEmpty) return shifts.join(', ');
+    }
+    return '';
+  }
+
+  static String _formatServiceEndedMessage({
+    required String providerName,
+    required String serviceName,
+    required String effectiveDate,
+    required bool isScheduledFuture,
+    required String shiftSummary,
+    required String reason,
+  }) {
+    final lines = <String>[
+      isScheduledFuture
+          ? '$providerName will stop providing your $serviceName service from $effectiveDate.'
+          : '$providerName has stopped providing your $serviceName service.',
+      'Service: $serviceName',
+      'Provider: $providerName',
+      if (shiftSummary.isNotEmpty) 'Shift: $shiftSummary',
+      'Effective date: $effectiveDate',
+      if (reason.isNotEmpty) 'Reason: $reason',
+    ];
+    return lines.join('\n');
+  }
+
+  /// Lazily finalizes any regular subscriptions whose provider-scheduled ending
+  /// date (from an In Progress / Arrived visit) has been reached according to
+  /// the shared App Date & Time. Never deletes rows, attendance, or payments.
+  static void finalizeDueScheduledEndings(Database db) {
+    final todayStr = AppClockHelper.getAppDateStr(db);
+    final nowIso = AppClockHelper.getAppNowIso(db);
+    final rows = db.select(
+      '''
+      SELECT request_id, selected_days
+      FROM ServiceRequests
+      WHERE UPPER(status) IN ('ACCEPTED', 'ACTIVE')
+        AND selected_days LIKE '%EndingScheduled%';
+      ''',
+    );
+    for (final row in rows) {
+      final parsed = JsonScheduleHelper.parseSelectedDaysSafe(row['selected_days']);
+      final lc = parsed['subscription_lifecycle'];
+      if (lc is! Map) continue;
+      if ((lc['state'] ?? '').toString() != 'EndingScheduled') continue;
+      final schedDate = (lc['scheduled_end_date'] ?? '').toString().trim();
+      if (schedDate.isNotEmpty && todayStr.compareTo(schedDate) >= 0) {
+        parsed['subscription_lifecycle'] = {
+          ...Map<String, dynamic>.from(lc),
+          'state': 'Ended',
+          'ended_from_date': schedDate,
+          'finalized_at': nowIso,
+        };
+        db.execute(
+          '''
+          UPDATE ServiceRequests
+          SET status = 'Terminated', selected_days = ?
+          WHERE request_id = ?;
+          ''',
+          [jsonEncode(parsed), row['request_id']],
+        );
+      }
+    }
+  }
+
+  static List<Map<String, dynamic>> _findFutureAcceptedSharings(
+    Database db,
+    int requestId,
+    String todayStr,
+  ) {
+    return db
+        .select(
+          '''
+          SELECT rna.arrangement_id, substr(rna.service_date, 1, 10) AS service_date,
+                 u_rec.user_name AS recipient_name
+          FROM ResidentNeighbourArrangements rna
+          LEFT JOIN Users u_rec ON rna.recipient_user_id = u_rec.user_id
+          WHERE rna.service_request_id = ?
+            AND rna.status = 'Accepted'
+            AND substr(rna.service_date, 1, 10) >= ?
+          ORDER BY rna.service_date ASC;
+          ''',
+          [requestId, todayStr],
+        )
+        .map((r) => Map<String, dynamic>.from(r))
+        .toList();
+  }
+
+  static LocalResponse getActiveRegularResidentsForOffering(
+    Database db,
+    int providerId, {
+    required Map<String, String> headers,
+    required Map<String, String> query,
+  }) {
+    finalizeDueScheduledEndings(db);
+    final spRows = db.select(
+      '''
+      SELECT sp.provider_id, sp.user_id, sp.subservice_id, sp.is_active,
+             s.name AS subservice_name, s.service_name
+      FROM ServiceProviders sp
+      INNER JOIN SubService s ON sp.subservice_id = s.Id
+      WHERE sp.provider_id = ?
+      LIMIT 1;
+      ''',
+      [providerId],
+    );
+    if (spRows.isEmpty) {
+      return const LocalResponse(404, {
+        'success': false,
+        'message': 'Provider service not found.',
+      });
+    }
+    final sp = spRows.first;
+    final ownerId = sp['user_id'] as int;
+    final subId = sp['subservice_id'] as int;
+    final todayStr = AppClockHelper.getAppDateStr(db);
+
+    final reqRows = db.select(
+      '''
+      SELECT sr.request_id, sr.resident_id, sr.status, sr.selected_days,
+             u.user_name AS resident_name, u.user_image AS resident_image
+      FROM ServiceRequests sr
+      INNER JOIN Users u ON sr.resident_id = u.user_id
+      WHERE (sr.provider_id = ? OR (sr.provider_id = ? AND sr.sub_service_id = ?))
+        AND sr.sub_service_id = ?
+        AND UPPER(sr.status) IN ('ACCEPTED', 'ACTIVE')
+      ORDER BY u.user_name ASC;
+      ''',
+      [providerId, ownerId, subId, subId],
+    );
+
+    final customers = <Map<String, dynamic>>[];
+    int acceptedExtraCount = 0;
+    for (final r in reqRows) {
+      final parsed = JsonScheduleHelper.parseSelectedDaysSafe(r['selected_days']);
+      if (_isExtraRequest(parsed)) {
+        acceptedExtraCount++;
+        continue;
+      }
+      final lc = parsed['subscription_lifecycle'] is Map
+          ? Map<String, dynamic>.from(parsed['subscription_lifecycle'] as Map)
+          : const <String, dynamic>{};
+      if ((lc['state'] ?? '').toString() == 'Ended') continue;
+      final sharings = _findFutureAcceptedSharings(
+        db,
+        r['request_id'] as int,
+        todayStr,
+      );
+      customers.add({
+        'request_id': r['request_id'],
+        'resident_id': r['resident_id'],
+        'resident_name': r['resident_name'],
+        'resident_image': r['resident_image'],
+        'shift': _extractShiftSummary(parsed),
+        'lifecycle_state': lc['state'] ?? 'Active',
+        'scheduled_end_date': lc['scheduled_end_date'],
+        'future_accepted_sharings': sharings,
+      });
+    }
+
+    return LocalResponse(200, {
+      'success': true,
+      'provider_id': providerId,
+      'service_name': sp['subservice_name'] ?? sp['service_name'] ?? 'Service',
+      'active_regular_count': customers.length,
+      'accepted_extra_count': acceptedExtraCount,
+      'residents': customers,
+    });
+  }
+
+  static LocalResponse endServiceForOneResident(
+    Database db,
+    int providerId, {
+    required Map<String, String> headers,
+    required Map<String, dynamic> body,
+  }) {
+    finalizeDueScheduledEndings(db);
+    final requestId = int.tryParse((body['request_id'] ?? '').toString()) ?? 0;
+    final cleanReason = (body['reason'] ?? '').toString().trim();
+    if (requestId <= 0) {
+      return const LocalResponse(400, {
+        'success': false,
+        'message': 'Valid request_id is required.',
+      });
+    }
+    if (cleanReason.isEmpty) {
+      return const LocalResponse(400, {
+        'success': false,
+        'message': 'Please provide a reason for ending this service.',
+      });
+    }
+
+    final spRows = db.select(
+      '''
+      SELECT sp.provider_id, sp.user_id, sp.subservice_id,
+             u.user_name AS provider_name, s.name AS subservice_name, s.service_name
+      FROM ServiceProviders sp
+      INNER JOIN Users u ON sp.user_id = u.user_id
+      INNER JOIN SubService s ON sp.subservice_id = s.Id
+      WHERE sp.provider_id = ?
+      LIMIT 1;
+      ''',
+      [providerId],
+    );
+    if (spRows.isEmpty) {
+      return const LocalResponse(404, {
+        'success': false,
+        'message': 'Provider service not found.',
+      });
+    }
+    final sp = spRows.first;
+    final ownerId = sp['user_id'] as int;
+    final authHeaderId = int.tryParse((headers['x-user-id'] ?? '').toString());
+    if (authHeaderId != null && authHeaderId > 0 && authHeaderId != ownerId) {
+      return const LocalResponse(403, {
+        'success': false,
+        'message': 'Unauthorized: You do not own this service offering.',
+      });
+    }
+
+    final subId = sp['subservice_id'] as int;
+    final providerName = (sp['provider_name'] ?? 'Provider').toString();
+    final serviceName =
+        (sp['subservice_name'] ?? sp['service_name'] ?? 'Service').toString();
+    final todayStr = AppClockHelper.getAppDateStr(db);
+    final tomorrowStr = _addOneDay(todayStr);
+    final nowIso = AppClockHelper.getAppNowIso(db);
+
+    return LocalDatabaseManager.instance.runInTransaction<LocalResponse>((txDb) {
+      final srRows = txDb.select(
+        '''
+        SELECT sr.request_id, sr.resident_id, sr.provider_id, sr.sub_service_id,
+               sr.status, sr.selected_days
+        FROM ServiceRequests sr
+        WHERE sr.request_id = ?
+          AND (sr.provider_id = ? OR (sr.provider_id = ? AND sr.sub_service_id = ?))
+          AND sr.sub_service_id = ?
+        LIMIT 1;
+        ''',
+        [requestId, providerId, ownerId, subId, subId],
+      );
+      if (srRows.isEmpty) {
+        return const LocalResponse(404, {
+          'success': false,
+          'message': 'Subscription not found for this service offering.',
+        });
+      }
+      final sr = srRows.first;
+      final srStatusUpper = (sr['status'] ?? '').toString().trim().toUpperCase();
+      if (srStatusUpper != 'ACCEPTED' && srStatusUpper != 'ACTIVE') {
+        return const LocalResponse(409, {
+          'success': false,
+          'message': 'This subscription is already ended or not active.',
+        });
+      }
+
+      final parsed = JsonScheduleHelper.parseSelectedDaysSafe(sr['selected_days']);
+      if (_isExtraRequest(parsed)) {
+        return const LocalResponse(400, {
+          'success': false,
+          'message':
+              'One-time / extra deliveries cannot be ended via regular unsubscribe.',
+        });
+      }
+      final existingLc = parsed['subscription_lifecycle'] is Map
+          ? Map<String, dynamic>.from(parsed['subscription_lifecycle'] as Map)
+          : <String, dynamic>{};
+      if ((existingLc['state'] ?? '').toString() == 'Ended' ||
+          (existingLc['state'] ?? '').toString() == 'EndingScheduled') {
+        return const LocalResponse(409, {
+          'success': false,
+          'message':
+              'This subscription has already ended or is already scheduled to end.',
+        });
+      }
+
+      // Rule 3: Block if future accepted sharing exists.
+      final futureSharings =
+          _findFutureAcceptedSharings(txDb, requestId, todayStr);
+      if (futureSharings.isNotEmpty) {
+        final datesLabel = futureSharings
+            .map((sh) => sh['service_date'].toString())
+            .toSet()
+            .join(', ');
+        return LocalResponse(409, {
+          'success': false,
+          'conflict_type': 'FUTURE_ACCEPTED_SHARING',
+          'conflicts': futureSharings,
+          'message':
+              'Cannot end this service while future accepted sharing exists ($datesLabel). Please manage the sharing arrangement first.',
+        });
+      }
+
+      // Rule 2: If today's visit is In Progress or Arrived, schedule ending from tomorrow.
+      final visitStatuses = parsed['visit_statuses'] is Map
+          ? Map<String, dynamic>.from(parsed['visit_statuses'] as Map)
+          : <String, dynamic>{};
+      final todayVisit = visitStatuses[todayStr] is Map
+          ? (visitStatuses[todayStr]['status'] ?? '').toString().trim()
+          : '';
+      final isVisitActiveToday =
+          todayVisit == 'In Progress' || todayVisit == 'Arrived';
+      final effectiveDate = isVisitActiveToday ? tomorrowStr : todayStr;
+
+      parsed['subscription_lifecycle'] = {
+        ...existingLc,
+        'state': isVisitActiveToday ? 'EndingScheduled' : 'Ended',
+        if (isVisitActiveToday) 'scheduled_end_date': tomorrowStr,
+        'ended_from_date': effectiveDate,
+        'ended_by_provider': true,
+        'reason': cleanReason,
+        'status': isVisitActiveToday ? 'ScheduledByProvider' : 'EndedByProvider',
+        'responded_at': nowIso,
+      };
+
+      txDb.execute(
+        '''
+        UPDATE ServiceRequests
+        SET status = ?, selected_days = ?
+        WHERE request_id = ?;
+        ''',
+        [
+          isVisitActiveToday ? sr['status'] : 'Terminated',
+          jsonEncode(parsed),
+          requestId,
+        ],
+      );
+
+      final shiftSummary = _extractShiftSummary(parsed);
+      final notifMsg = _formatServiceEndedMessage(
+        providerName: providerName,
+        serviceName: serviceName,
+        effectiveDate: effectiveDate,
+        isScheduledFuture: isVisitActiveToday,
+        shiftSummary: shiftSummary,
+        reason: cleanReason,
+      );
+      txDb.execute(
+        '''
+        INSERT INTO Notifications (
+          user_id, notification_type, title, message, is_read, created_at,
+          sender_user_id, request_id
+        ) VALUES (?, 'TerminationApproved', 'Service Ended by Provider', ?, 0, ?, ?, ?);
+        ''',
+        [sr['resident_id'], notifMsg, nowIso, ownerId, requestId],
+      );
+
+      return LocalResponse(200, {
+        'success': true,
+        'request_id': requestId,
+        'resident_id': sr['resident_id'],
+        'effective_date': effectiveDate,
+        'scheduled_from_tomorrow': isVisitActiveToday,
+        'message': isVisitActiveToday
+            ? 'Today\'s active visit will continue. Service will end from $tomorrowStr.'
+            : 'Service ended for this resident and notification sent.',
+      });
+    });
+  }
+
   static LocalResponse setProviderServiceStatus(
     Database db,
     int providerId, {
     required bool isActive,
+    Map<String, String> headers = const {},
+    Map<String, dynamic> body = const {},
   }) {
+    finalizeDueScheduledEndings(db);
     final existing = db.select(
-      'SELECT provider_id, user_id, subservice_id FROM ServiceProviders WHERE provider_id = ? LIMIT 1;',
+      '''
+      SELECT sp.provider_id, sp.user_id, sp.subservice_id,
+             u.user_name AS provider_name, s.name AS subservice_name, s.service_name
+      FROM ServiceProviders sp
+      INNER JOIN Users u ON sp.user_id = u.user_id
+      INNER JOIN SubService s ON sp.subservice_id = s.Id
+      WHERE sp.provider_id = ?
+      LIMIT 1;
+      ''',
       [providerId],
     );
     if (existing.isEmpty) {
@@ -934,18 +1342,231 @@ class ProviderHandler {
       });
     }
 
-    db.execute(
-      'UPDATE ServiceProviders SET is_active = ? WHERE provider_id = ?;',
-      [isActive ? 1 : 0, providerId],
-    );
+    if (isActive) {
+      db.execute(
+        'UPDATE ServiceProviders SET is_active = 1 WHERE provider_id = ?;',
+        [providerId],
+      );
+      return LocalResponse(200, {
+        'success': true,
+        'provider_id': providerId,
+        'is_active': true,
+        'message': 'Service reactivated successfully',
+      });
+    }
 
-    return LocalResponse(200, {
-      'success': true,
-      'provider_id': providerId,
-      'is_active': isActive,
-      'message': isActive
-          ? 'Service reactivated successfully'
-          : 'Service deactivated successfully',
+    final sp = existing.first;
+    final ownerId = sp['user_id'] as int;
+    final authHeaderId = int.tryParse((headers['x-user-id'] ?? '').toString());
+    if (authHeaderId != null && authHeaderId > 0 && authHeaderId != ownerId) {
+      return const LocalResponse(403, {
+        'success': false,
+        'message': 'Unauthorized: You do not own this service offering.',
+      });
+    }
+
+    final subId = sp['subservice_id'] as int;
+    final providerName = (sp['provider_name'] ?? 'Provider').toString();
+    final serviceName =
+        (sp['subservice_name'] ?? sp['service_name'] ?? 'Service').toString();
+    final cleanReason = (body['reason'] ?? '').toString().trim();
+    final todayStr = AppClockHelper.getAppDateStr(db);
+    final tomorrowStr = _addOneDay(todayStr);
+    final nowIso = AppClockHelper.getAppNowIso(db);
+
+    return LocalDatabaseManager.instance.runInTransaction<LocalResponse>((txDb) {
+      // Find ALL accepted/active requests for this offering
+      final activeRows = txDb.select(
+        '''
+        SELECT sr.request_id, sr.resident_id, sr.status, sr.selected_days,
+               u.user_name AS resident_name
+        FROM ServiceRequests sr
+        INNER JOIN Users u ON sr.resident_id = u.user_id
+        WHERE (sr.provider_id = ? OR (sr.provider_id = ? AND sr.sub_service_id = ?))
+          AND sr.sub_service_id = ?
+          AND UPPER(sr.status) IN ('ACCEPTED', 'ACTIVE');
+        ''',
+        [providerId, ownerId, subId, subId],
+      );
+
+      final regularToEnd = <Map<String, dynamic>>[];
+      int preservedAcceptedExtras = 0;
+      final sharingConflicts = <Map<String, dynamic>>[];
+
+      for (final r in activeRows) {
+        final parsed = JsonScheduleHelper.parseSelectedDaysSafe(r['selected_days']);
+        if (_isExtraRequest(parsed)) {
+          preservedAcceptedExtras++;
+          continue; // Rule 1: Preserve accepted one-time/extra deliveries!
+        }
+        final lc = parsed['subscription_lifecycle'] is Map
+            ? Map<String, dynamic>.from(parsed['subscription_lifecycle'] as Map)
+            : <String, dynamic>{};
+        if ((lc['state'] ?? '').toString() == 'Ended' ||
+            (lc['state'] ?? '').toString() == 'EndingScheduled') {
+          continue; // Already ended/scheduled — idempotent!
+        }
+
+        // Rule 3: Check future accepted sharing BEFORE changing ANY record!
+        final sharings = _findFutureAcceptedSharings(
+          txDb,
+          r['request_id'] as int,
+          todayStr,
+        );
+        if (sharings.isNotEmpty) {
+          sharingConflicts.add({
+            'request_id': r['request_id'],
+            'resident_id': r['resident_id'],
+            'resident_name': r['resident_name'],
+            'dates': sharings.map((sh) => sh['service_date']).toList(),
+          });
+        }
+        regularToEnd.add({
+          'row': r,
+          'parsed': parsed,
+          'lc': lc,
+        });
+      }
+
+      if (sharingConflicts.isNotEmpty) {
+        return LocalResponse(409, {
+          'success': false,
+          'conflict_type': 'FUTURE_ACCEPTED_SHARING',
+          'conflicts': sharingConflicts,
+          'message':
+              'Cannot stop this service yet: ${sharingConflicts.length} active subscription(s) have future accepted sharing arrangements. Please resolve sharing first.',
+        });
+      }
+
+      // Mark the offering inactive so it stops accepting new requests.
+      txDb.execute(
+        'UPDATE ServiceProviders SET is_active = 0 WHERE provider_id = ?;',
+        [providerId],
+      );
+
+      int endedNowCount = 0;
+      int scheduledCount = 0;
+      final notifiedResidentIds = <int>{};
+
+      for (final entry in regularToEnd) {
+        final r = entry['row'] as Map<String, dynamic>;
+        final parsed = entry['parsed'] as Map<String, dynamic>;
+        final existingLc = entry['lc'] as Map<String, dynamic>;
+        final reqId = r['request_id'] as int;
+        final resId = r['resident_id'] as int;
+
+        final visitStatuses = parsed['visit_statuses'] is Map
+            ? Map<String, dynamic>.from(parsed['visit_statuses'] as Map)
+            : <String, dynamic>{};
+        final todayVisit = visitStatuses[todayStr] is Map
+            ? (visitStatuses[todayStr]['status'] ?? '').toString().trim()
+            : '';
+        final isVisitActiveToday =
+            todayVisit == 'In Progress' || todayVisit == 'Arrived';
+        final effectiveDate = isVisitActiveToday ? tomorrowStr : todayStr;
+
+        parsed['subscription_lifecycle'] = {
+          ...existingLc,
+          'state': isVisitActiveToday ? 'EndingScheduled' : 'Ended',
+          if (isVisitActiveToday) 'scheduled_end_date': tomorrowStr,
+          'ended_from_date': effectiveDate,
+          'ended_by_provider': true,
+          if (cleanReason.isNotEmpty) 'reason': cleanReason,
+          'status': isVisitActiveToday ? 'ScheduledByProvider' : 'EndedByProvider',
+          'responded_at': nowIso,
+        };
+
+        txDb.execute(
+          '''
+          UPDATE ServiceRequests
+          SET status = ?, selected_days = ?
+          WHERE request_id = ?;
+          ''',
+          [
+            isVisitActiveToday ? r['status'] : 'Terminated',
+            jsonEncode(parsed),
+            reqId,
+          ],
+        );
+
+        if (isVisitActiveToday) {
+          scheduledCount++;
+        } else {
+          endedNowCount++;
+        }
+
+        final shiftSummary = _extractShiftSummary(parsed);
+        final notifMsg = _formatServiceEndedMessage(
+          providerName: providerName,
+          serviceName: serviceName,
+          effectiveDate: effectiveDate,
+          isScheduledFuture: isVisitActiveToday,
+          shiftSummary: shiftSummary,
+          reason: cleanReason,
+        );
+        txDb.execute(
+          '''
+          INSERT INTO Notifications (
+            user_id, notification_type, title, message, is_read, created_at,
+            sender_user_id, request_id
+          ) VALUES (?, 'TerminationApproved', 'Service Ended by Provider', ?, 0, ?, ?, ?);
+          ''',
+          [resId, notifMsg, nowIso, ownerId, reqId],
+        );
+        notifiedResidentIds.add(resId);
+      }
+
+      // Rule 4: Decline pending NEW REGULAR service requests for this offering.
+      // Pending one-time/extra requests are intentionally left untouched.
+      final pendingRows = txDb.select(
+        '''
+        SELECT sr.request_id, sr.resident_id, sr.selected_days
+        FROM ServiceRequests sr
+        WHERE (sr.provider_id = ? OR (sr.provider_id = ? AND sr.sub_service_id = ?))
+          AND sr.sub_service_id = ?
+          AND UPPER(sr.status) = 'PENDING';
+        ''',
+        [providerId, ownerId, subId, subId],
+      );
+      int declinedPendingRegularCount = 0;
+      int untouchedPendingExtraCount = 0;
+      for (final pr in pendingRows) {
+        final parsed = JsonScheduleHelper.parseSelectedDaysSafe(pr['selected_days']);
+        if (_isExtraRequest(parsed)) {
+          untouchedPendingExtraCount++;
+          continue;
+        }
+        txDb.execute(
+          "UPDATE ServiceRequests SET status = 'Rejected' WHERE request_id = ?;",
+          [pr['request_id']],
+        );
+        final declineMsg =
+            '$providerName is no longer accepting the $serviceName service.${cleanReason.isNotEmpty ? ' Reason: $cleanReason' : ''}';
+        txDb.execute(
+          '''
+          INSERT INTO Notifications (
+            user_id, notification_type, title, message, is_read, created_at,
+            sender_user_id, request_id
+          ) VALUES (?, 'RequestRejected', 'Service No Longer Available', ?, 0, ?, ?, ?);
+          ''',
+          [pr['resident_id'], declineMsg, nowIso, ownerId, pr['request_id']],
+        );
+        declinedPendingRegularCount++;
+      }
+
+      return LocalResponse(200, {
+        'success': true,
+        'provider_id': providerId,
+        'is_active': false,
+        'ended_regular_count': endedNowCount,
+        'scheduled_end_count': scheduledCount,
+        'notified_resident_count': notifiedResidentIds.length,
+        'declined_pending_regular_count': declinedPendingRegularCount,
+        'preserved_accepted_extra_count': preservedAcceptedExtras,
+        'untouched_pending_extra_count': untouchedPendingExtraCount,
+        'message':
+            'Service stopped. $endedNowCount ended now, $scheduledCount scheduled from tomorrow, $declinedPendingRegularCount pending regular request(s) declined.',
+      });
     });
   }
 

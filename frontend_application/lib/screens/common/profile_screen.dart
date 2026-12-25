@@ -8,6 +8,7 @@ import '../../local_backend/db_manager.dart';
 import '../../models/user_model.dart';
 import '../../services/api_service.dart';
 import '../../services/global.dart';
+import '../../widgets/emergency_contact_card.dart';
 import '../../widgets/profile_avatar.dart';
 import '../../widgets/user_reputation_sheet.dart';
 
@@ -725,6 +726,10 @@ class _ProfileScreenState extends State<ProfileScreen> {
                     ),
                   ),
                 ),
+                if (roleUpper == 'RESIDENT') ...[
+                  const SizedBox(height: 16),
+                  const ResidentEmergencyContactCard(),
+                ],
                 const SizedBox(height: 16),
                 Card(
                   elevation: 1,

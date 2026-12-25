@@ -1,5 +1,7 @@
 package com.example.frontend_application
 
+import android.content.Intent
+import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import io.flutter.embedding.android.FlutterActivity
@@ -17,6 +19,26 @@ class MainActivity : FlutterActivity() {
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "com.dailyvisitor/dialer")
+            .setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "openDialer" -> {
+                        val phone = call.argument<String>("phoneNumber")?.trim() ?: ""
+                        if (phone.isEmpty()) {
+                            result.error("INVALID_PHONE", "Phone number is required.", null)
+                            return@setMethodCallHandler
+                        }
+                        try {
+                            val intent = Intent(Intent.ACTION_DIAL, Uri.parse("tel:$phone"))
+                            startActivity(intent)
+                            result.success(true)
+                        } catch (e: Exception) {
+                            result.error("DIAL_FAILED", e.message ?: "Could not open phone dialer.", null)
+                        }
+                    }
+                    else -> result.notImplemented()
+                }
+            }
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, channelName)
             .setMethodCallHandler { call, result ->
                 when (call.method) {

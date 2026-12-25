@@ -4,6 +4,8 @@ import 'package:sqlite3/sqlite3.dart';
 
 import '../api_router.dart';
 import '../features/attendance_tracking_feature.dart';
+import '../features/price_revisions_feature.dart';
+import '../features/provider_services_feature.dart';
 import '../features/temporary_pause_rules.dart';
 import '../helpers/app_helpers.dart';
 import '../helpers/date_and_sharing_helpers.dart';
@@ -26,6 +28,7 @@ class ResidentMyServicesHandler {
     required Map<String, String> query,
   }) {
     AttendanceService.processExpiredConfirmations(db);
+    ProviderHandler.finalizeDueScheduledEndings(db);
 
     final residentId = paramResidentId ?? int.tryParse(query['resident_id'] ?? '');
     if (residentId == null || residentId <= 0) {
@@ -40,6 +43,7 @@ class ResidentMyServicesHandler {
         'message': 'Unauthorized: cannot access another resident\'s services.',
       });
     }
+    PriceRevisionsHandler.applyDuePriceRevisions(db);
     const hasResident = true;
 
     final rawRows = db.select(
@@ -424,8 +428,62 @@ class ResidentMyServicesHandler {
               parsedDays is Map ? parsedDays['availability_start_time'] : null,
           'availability_end_time':
               parsedDays is Map ? parsedDays['availability_end_time'] : null,
-          'service_price': row['service_price'] ?? row['provider_unit_price'] ?? 0,
-          'unit_price': row['service_price'] ?? row['provider_unit_price'] ?? 0,
+          'service_price': () {
+            final offId = (row['resolved_sp_provider_id'] as num?)?.toInt() ?? 0;
+            final revPrice = offId > 0
+                ? PriceRevisionsHandler.resolveEffectivePriceForDate(
+                    db,
+                    providerOfferingId: offId,
+                    dateStr: todayYmd,
+                  )
+                : null;
+            if (revPrice != null && revPrice > 0) return revPrice;
+            final provP = (row['provider_unit_price'] as num?)?.toDouble() ?? 0.0;
+            final subP = (row['service_price'] as num?)?.toDouble() ?? 0.0;
+            if (provP > 0) return provP;
+            return subP;
+          }(),
+          'unit_price': () {
+            final offId = (row['resolved_sp_provider_id'] as num?)?.toInt() ?? 0;
+            final revPrice = offId > 0
+                ? PriceRevisionsHandler.resolveEffectivePriceForDate(
+                    db,
+                    providerOfferingId: offId,
+                    dateStr: todayYmd,
+                  )
+                : null;
+            if (revPrice != null && revPrice > 0) return revPrice;
+            final provP = (row['provider_unit_price'] as num?)?.toDouble() ?? 0.0;
+            final subP = (row['service_price'] as num?)?.toDouble() ?? 0.0;
+            if (provP > 0) return provP;
+            return subP;
+          }(),
+          'provider_current_price':
+              (row['provider_unit_price'] as num?)?.toDouble() ?? 0.0,
+          'subscribed_price': (() {
+            final subP = (row['service_price'] as num?)?.toDouble() ?? 0.0;
+            if (subP > 0) return subP;
+            return (row['provider_unit_price'] as num?)?.toDouble() ?? 0.0;
+          })(),
+          'upcoming_price_revision': (() {
+            final offId = (row['resolved_sp_provider_id'] as num?)?.toInt() ?? 0;
+            return offId > 0
+                ? PriceRevisionsHandler.getUpcomingRevisionForOffering(
+                    db,
+                    offId,
+                    todayStr: todayYmd,
+                  )
+                : null;
+          })(),
+          'latest_applied_revision': (() {
+            final offId = (row['resolved_sp_provider_id'] as num?)?.toInt() ?? 0;
+            return offId > 0
+                ? PriceRevisionsHandler.getLatestAppliedRevisionForOffering(
+                    db,
+                    offId,
+                  )
+                : null;
+          })(),
           'price_unit': unitStr,
           'address': cleanAddr.join(', '),
           'area': row['resident_area'] ?? '',
@@ -790,6 +848,20 @@ class ResidentMyServicesHandler {
       s['today_attendance_id'] = att?['attendance_id'];
       s['today_attendance_status'] = att?['attendance_status'] ?? 'Scheduled';
       final attId = att?['attendance_id'];
+      // Determine whether this resident is the actual recipient for today's
+      // occurrence (R2 for accepted shared deliveries; R1 for normal dates).
+      final todayArrs = (rnaByRequestMap[s['request_id']] ?? const [])
+          .where((rna) =>
+              (rna['status'] ?? '').toString() == 'Accepted' &&
+              (rna['service_date'] ?? '').toString() == todayYmd)
+          .toList();
+      final acceptedRecipientId = todayArrs.isNotEmpty
+          ? (todayArrs.first['recipient_user_id'] as num?)?.toInt()
+          : null;
+      final isActualRecipientToday = acceptedRecipientId != null
+          ? acceptedRecipientId == residentId
+          : !isSharedItem;
+      s['today_can_rate'] = isActualRecipientToday;
       if (attId != null) {
         final myR = db.select(
           '''

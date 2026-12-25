@@ -181,7 +181,9 @@ class ServiceScheduleHelper {
       final rawShifts = day['shifts'];
       if (rawShifts is List) {
         for (final sh in rawShifts) {
-          final rawTitle = sh is Map ? sh['title'] : sh;
+          final rawTitle = sh is Map
+              ? (sh['title'] ?? sh['shift'] ?? sh['shift_title'])
+              : sh;
           final normalized = normalizeShiftName(rawTitle);
           if (normalized.isNotEmpty) {
             shifts.add(normalized);
@@ -289,30 +291,83 @@ class ServiceScheduleHelper {
   }
 
   /// Formats time window from service request
+  /// Returns all 7 weekdays (`Monday`..`Sunday`) paired with each day's actual
+  /// configured quantity from `service['schedule']` (or `0 <unit>` for
+  /// unscheduled days). Never assumes all days share the same quantity.
+  static List<Map<String, dynamic>> getAllWeekdayQuantities(
+    Map<String, dynamic> service,
+  ) {
+    final unit = (service['price_unit'] ?? service['unit'] ?? '').toString().trim();
+    final schedule = decodeSchedule(service['schedule']);
+    final qtyByDay = <String, String>{};
+    for (final day in schedule) {
+      final rawName =
+          (day['day_title'] ?? day['day'] ?? day['name'] ?? '').toString().trim();
+      final lower = rawName.toLowerCase();
+      final qRaw = day['quantity']?.toString().trim() ?? '';
+      final qFormatted = qRaw.isNotEmpty
+          ? ((unit.isNotEmpty && !qRaw.toLowerCase().contains(unit.toLowerCase()))
+              ? '$qRaw $unit'
+              : qRaw)
+          : '';
+      if (lower == 'every day' || lower == 'all days' || lower == 'daily') {
+        for (final wd in dayNames) {
+          qtyByDay[wd] = qFormatted;
+        }
+      } else {
+        for (final wd in dayNames) {
+          if (wd.toLowerCase() == lower ||
+              wd.toLowerCase().startsWith(lower.substring(0, lower.length >= 3 ? 3 : lower.length))) {
+            qtyByDay[wd] = qFormatted;
+            break;
+          }
+        }
+      }
+    }
+    return dayNames.map((wd) {
+      final q = qtyByDay[wd] ?? '';
+      final hasScheduled = q.isNotEmpty && !q.startsWith('0 ') && q != '0';
+      return {
+        'day': wd,
+        'quantity': q.isNotEmpty ? q : (unit.isNotEmpty ? '0 $unit' : '0'),
+        'is_scheduled': hasScheduled,
+      };
+    }).toList();
+  }
+
   static String formatTimeWindow(Map<String, dynamic> service, [Map<String, dynamic>? day]) {
+    // 1. Prefer the Resident's actual selected delivery window (availability window).
+    final availStart = (service['availability_start_time'] ?? '').toString().trim();
+    final availEnd = (service['availability_end_time'] ?? '').toString().trim();
+    if (availStart.isNotEmpty && availEnd.isNotEmpty) {
+      return '$availStart - $availEnd';
+    }
+    // 2. Next use the subscription's stored from_time / to_time.
+    final from = (service['from_time'] ?? '').toString().trim();
+    final to = (service['to_time'] ?? '').toString().trim();
+    if (from.isNotEmpty && to.isNotEmpty) {
+      return '$from - $to';
+    }
+    // 3. Fall back to the day's configured shift window.
     if (day != null) {
       final shifts = day['shifts'];
       if (shifts is List && shifts.isNotEmpty && shifts.first is Map) {
         final list = shifts.whereType<Map>().map((s) {
-          final from = s['from_time']?.toString() ?? '';
-          final to = s['to_time']?.toString() ?? '';
-          final title = s['title']?.toString() ?? '';
-          if (from.isNotEmpty && to.isNotEmpty) {
-            return '$title ($from - $to)';
+          final sf = s['from_time']?.toString().trim() ?? '';
+          final st = s['to_time']?.toString().trim() ?? '';
+          final title = s['title']?.toString().trim() ?? '';
+          if (sf.isNotEmpty && st.isNotEmpty) {
+            return title.isNotEmpty ? '$title ($sf - $st)' : '$sf - $st';
           }
           return title;
         }).where((str) => str.isNotEmpty).toList();
         if (list.isNotEmpty) return list.join(', ');
       }
     }
-    final from = service['from_time']?.toString() ?? '';
-    final to = service['to_time']?.toString() ?? '';
-    if (from.isNotEmpty && to.isNotEmpty) {
-      return '$from - $to';
-    } else if (from.isNotEmpty) {
+    if (from.isNotEmpty) {
       return from;
     }
-    return '06:00 - 10:00';
+    return '';
   }
 
   /// Returns active temporary pause metadata if present
@@ -519,8 +574,14 @@ class ServiceScheduleHelper {
       // 1. Regular active service
       if (isScheduledOnDate(service, today)) {
         final schedule = decodeSchedule(service['schedule']);
-        final dayMatches = schedule.where((d) =>
-            (d['day_title'] ?? '').toString().toLowerCase() == targetDayName).toList();
+        final dayMatches = schedule
+            .where((d) =>
+                (d['day_title'] ?? d['day'] ?? '')
+                    .toString()
+                    .trim()
+                    .toLowerCase() ==
+                targetDayName)
+            .toList();
         final dayObj = dayMatches.isNotEmpty ? dayMatches.first : null;
         
         final quantity = dayObj?['quantity']?.toString().trim();
@@ -575,7 +636,9 @@ class ServiceScheduleHelper {
             String sTitle = 'Morning';
             String sTimeWindow = '';
             if (s is Map) {
-              final normalized = normalizeShiftName(s['title']);
+              final normalized = normalizeShiftName(
+                s['title'] ?? s['shift'] ?? s['shift_title'],
+              );
               sTitle = normalized.isNotEmpty ? normalized : 'Morning';
               final from = s['from_time']?.toString() ?? '';
               final to = s['to_time']?.toString() ?? '';
@@ -649,13 +712,19 @@ class ServiceScheduleHelper {
         }
       }
 
-      // 2. Extra requests under this service scheduled for today
+      // 2. Accepted extra requests under this service scheduled for today.
+      // Attach to the parent regular occurrence(s) for today so Resident
+      // sees Regular + Extra together in ONE card using the parent's actual
+      // address and shift/time window. Emit standalone only if the parent
+      // regular service is not scheduled today.
       final extraRequests = service['extra_requests'];
+      final todayExtras = <Map<String, dynamic>>[];
       if (extraRequests is List) {
         for (final extra in extraRequests) {
           if (extra is! Map) continue;
           final extraMap = Map<String, dynamic>.from(extra);
-          if (normalizeStatus(extraMap['status']) != 'Active') continue;
+          final extraStatus = normalizeStatus(extraMap['status']);
+          if (extraStatus != 'Active') continue;
 
           final selectedDates = extraMap['selected_dates'];
           final cancelledDates = (extraMap['cancelled_dates'] as List? ?? [])
@@ -664,17 +733,22 @@ class ServiceScheduleHelper {
 
           bool hasToday = false;
           String extraQuantity = '';
+          String extraDateStatus = 'Accepted';
           if (selectedDates is List) {
             for (final d in selectedDates) {
               String dStr = '';
               if (d is Map) {
                 dStr = d['date']?.toString() ?? '';
-                final dSt = (d['status'] ?? 'Accepted').toString().trim().toLowerCase();
+                final dSt =
+                    (d['status'] ?? 'Accepted').toString().trim().toLowerCase();
                 if (dStr == todayStr &&
                     !cancelledDates.contains(dStr) &&
                     dSt == 'accepted') {
                   hasToday = true;
                   extraQuantity = d['quantity']?.toString() ?? '';
+                  extraDateStatus =
+                      (d['delivery_status'] ?? d['status'] ?? 'Accepted')
+                          .toString();
                   break;
                 }
               } else if (d is String) {
@@ -689,22 +763,62 @@ class ServiceScheduleHelper {
 
           if (hasToday) {
             final unit = service['price_unit'] ?? service['unit'] ?? '';
-            occurrences.add({
-              'is_extra': true,
-              'service_name': service['service_name'] ?? 'Service',
-              'subservice_name': service['subservice_name'] ?? '',
-              'provider_name': service['provider_name'] ?? 'Provider',
-              'provider_contact': service['provider_contact'] ?? '',
-              'shift': 'Morning',
-              'time_window': formatTimeWindow(service),
-              'quantity': extraQuantity.isNotEmpty ? '$extraQuantity $unit'.trim() : 'Extra Service',
-              'status': 'Active',
-              'price': service['service_price'],
-              'unit': unit,
-              'service_data': service,
+            todayExtras.add({
+              'request_id': extraMap['request_id'],
+              'quantity': extraQuantity.isNotEmpty
+                  ? '$extraQuantity $unit'.trim()
+                  : 'Extra Service',
+              'status': normalizeStatus(extraDateStatus),
               'extra_details': extraMap['extra_details'] ?? '',
+              'service_data': extraMap,
             });
           }
+        }
+      }
+
+      if (todayExtras.isNotEmpty) {
+        final parentOccurrencesForToday = occurrences
+            .where((occ) =>
+                occ['is_extra'] != true &&
+                occ['request_id'] == service['request_id'])
+            .toList();
+        if (parentOccurrencesForToday.isNotEmpty) {
+          for (final occ in parentOccurrencesForToday) {
+            occ['extra_items'] = todayExtras;
+          }
+        } else {
+          // Non-regular day extra: still inherit parent's actual address and
+          // schedule time window instead of hardcoding 'Morning' / 'Active'.
+          final unit = service['price_unit'] ?? service['unit'] ?? '';
+          final inheritedShift = getDeliveryShifts(service);
+          final firstExtra = todayExtras.first;
+          final fallbackProvider =
+              (service['provider_name'] ?? 'Provider').toString();
+          final fallbackAddress =
+              (service['address'] ?? service['delivery_address'] ?? '')
+                  .toString()
+                  .trim();
+          occurrences.add({
+            'is_extra': true,
+            'request_id': firstExtra['request_id'] ?? service['request_id'],
+            'parent_request_id': service['request_id'],
+            'service_name': service['service_name'] ?? 'Service',
+            'subservice_name': service['subservice_name'] ?? '',
+            'provider_name': fallbackProvider,
+            'provider_image': service['provider_image'],
+            'provider_contact': service['provider_contact'] ?? '',
+            'shift': inheritedShift.isNotEmpty ? inheritedShift : 'Morning',
+            'time_window': formatTimeWindow(service),
+            'quantity': firstExtra['quantity'],
+            'status': firstExtra['status'],
+            'delivery_status': firstExtra['status'],
+            'price': service['service_price'],
+            'unit': unit,
+            'address': fallbackAddress,
+            'service_data': service,
+            'extra_details': firstExtra['extra_details'] ?? '',
+            'extra_items': todayExtras,
+          });
         }
       }
     }

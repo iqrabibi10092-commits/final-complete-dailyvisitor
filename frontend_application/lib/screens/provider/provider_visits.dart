@@ -5,6 +5,7 @@ import '../../services/api_service.dart';
 import '../../services/app_clock_service.dart';
 import '../../services/global.dart';
 import '../../services/provider_tracking_service.dart';
+import 'provider_i_am_here.dart';
 import 'provider_visit_details.dart';
 import 'provider_visit_card.dart';
 import '../common/alternative_service_screen.dart';
@@ -251,6 +252,14 @@ class _ProviderVisitsState extends State<ProviderVisits> {
       'provider_user_id': providerId,
       'status': status,
       'reason': reason,
+      if (status == 'Completed' &&
+          visit.alternativeProduct?['status'] == 'Approved') ...{
+        'deliver_as_alternative': true,
+        'alternative_suggestion_id':
+            visit.alternativeProduct!['suggestion_id'],
+        'delivered_product_name':
+            visit.alternativeProduct!['alternative_product_name'],
+      },
     };
 
     setState(() => isLoading = true);
@@ -263,6 +272,21 @@ class _ProviderVisitsState extends State<ProviderVisits> {
       if (!mounted) return;
       if (status == 'In Progress') {
         ProviderTrackingService.instance.startTrackingForProvider(providerId);
+        await Navigator.push(
+          context,
+          MaterialPageRoute(
+            builder: (context) => ProviderIAmHereScreen(
+              targetResidentId: (visit.isSharedDelivery && visit.deliverToUserId != null)
+                  ? visit.deliverToUserId
+                  : visit.residentId,
+              targetRequestId: visit.requestId,
+              targetServiceName: visit.service,
+              targetDate: visit.date,
+              autoStartSimulation: true,
+            ),
+          ),
+        );
+        if (!mounted) return;
       }
       _showMessage(result['message']?.toString() ?? 'Visit status updated.');
       setState(() {
@@ -889,12 +913,57 @@ class _ProviderVisitsState extends State<ProviderVisits> {
                           ),
                           if (shift.isNotEmpty || qty.isNotEmpty) ...[
                             const SizedBox(height: 2),
-                            Text(
-                              [if (shift.isNotEmpty) 'Shift: $shift', if (qty.isNotEmpty) 'Qty: $qty'].join(' • '),
-                              style: TextStyle(
-                                fontSize: 11.5,
-                                color: Colors.grey.shade600,
-                              ),
+                            Builder(
+                              builder: (context) {
+                                final rawDayQtys = s['day_quantities'];
+                                final dqList = rawDayQtys is List
+                                    ? rawDayQtys
+                                        .whereType<Map>()
+                                        .map((e) => Map<String, dynamic>.from(e))
+                                        .toList()
+                                    : <Map<String, dynamic>>[];
+                                final distinctQtys = dqList
+                                    .map((e) =>
+                                        (e['quantity'] ?? '').toString().trim())
+                                    .where((q) => q.isNotEmpty)
+                                    .toSet();
+                                if (distinctQtys.length > 1) {
+                                  return Column(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.start,
+                                    children: [
+                                      if (shift.isNotEmpty)
+                                        Text(
+                                          'Shift: $shift',
+                                          style: TextStyle(
+                                            fontSize: 11.5,
+                                            color: Colors.grey.shade600,
+                                          ),
+                                        ),
+                                      const SizedBox(height: 2),
+                                      for (final dq in dqList)
+                                        Text(
+                                          '${dq['day']} → ${dq['quantity']}',
+                                          style: TextStyle(
+                                            fontSize: 11.5,
+                                            fontWeight: FontWeight.w600,
+                                            color: Colors.blueGrey.shade800,
+                                          ),
+                                        ),
+                                    ],
+                                  );
+                                }
+                                return Text(
+                                  [
+                                    if (shift.isNotEmpty) 'Shift: $shift',
+                                    if (qty.isNotEmpty) 'Qty: $qty',
+                                  ].join(' • '),
+                                  style: TextStyle(
+                                    fontSize: 11.5,
+                                    color: Colors.grey.shade600,
+                                  ),
+                                );
+                              },
                             ),
                           ],
                         ],

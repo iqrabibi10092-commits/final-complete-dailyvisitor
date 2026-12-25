@@ -5,6 +5,8 @@ import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 import 'package:sqlite3/sqlite3.dart';
 
+import '../services/ad_feature_config.dart';
+import 'features/price_revisions_feature.dart';
 import 'helpers/app_helpers.dart';
 
 /// Centralized SQLite database manager for Daily Visitor's local Dart backend.
@@ -17,7 +19,7 @@ class LocalDatabaseManager {
 
   static final LocalDatabaseManager instance = LocalDatabaseManager._();
 
-  static const int currentSchemaVersion = 2;
+  static const int currentSchemaVersion = 11;
   static const String dbFileName = 'daily_visitor.db';
 
   Database? _db;
@@ -33,7 +35,12 @@ class LocalDatabaseManager {
   /// storage/permission errors surface to the UI instead of silently creating
   /// an ephemeral in-memory database.
   Future<Database> getDatabase({bool allowInMemoryFallback = false}) async {
-    if (_db != null) return _db!;
+    if (_db != null) {
+      // Ensure pending migrations or missing wallet tables are applied even if
+      // the app was hot-reloaded while an older DB connection remained open.
+      _ensureLatestMigrations(_db!);
+      return _db!;
+    }
     try {
       final docsDir = await getApplicationDocumentsDirectory();
       LocalMediaHelper.setCachedDocsDir(docsDir.path);
@@ -66,7 +73,7 @@ class LocalDatabaseManager {
       file.parent.createSync(recursive: true);
     }
     final db = sqlite3.open(path);
-    _configureAndMigrate(db);
+    _configureAndMigrate(db, isInMemory: false);
     _db = db;
     _dbPath = path;
     return db;
@@ -76,7 +83,7 @@ class LocalDatabaseManager {
   Database openInMemory() {
     close();
     final db = sqlite3.openInMemory();
-    _configureAndMigrate(db);
+    _configureAndMigrate(db, isInMemory: true);
     _db = db;
     _dbPath = ':memory:';
     return db;
@@ -89,17 +96,36 @@ class LocalDatabaseManager {
     _dbPath = null;
   }
 
-  void _configureAndMigrate(Database db) {
+  bool _tableExists(Database db, String tableName) {
+    final rows = db.select(
+      "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ? LIMIT 1;",
+      [tableName],
+    );
+    return rows.isNotEmpty;
+  }
+
+  bool _indexExists(Database db, String indexName) {
+    final rows = db.select(
+      "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ? LIMIT 1;",
+      [indexName],
+    );
+    return rows.isNotEmpty;
+  }
+
+  void _configureAndMigrate(Database db, {bool isInMemory = false}) {
     db.execute('PRAGMA foreign_keys = ON;');
     db.execute('PRAGMA busy_timeout = 5000;');
-    if (_dbPath != ':memory:') {
+    if (!isInMemory) {
       try {
         db.execute('PRAGMA journal_mode = WAL;');
       } catch (_) {
         // Ignore if WAL is unsupported in memory or restricted FS
       }
     }
+    _ensureLatestMigrations(db);
+  }
 
+  void _ensureLatestMigrations(Database db) {
     final versionRes = db.select('PRAGMA user_version;');
     final currentVersion = (versionRes.first['user_version'] as int?) ?? 0;
 
@@ -110,6 +136,730 @@ class LocalDatabaseManager {
     if (currentVersion < 2) {
       _migrateV2HashExistingPasswords(db);
       db.execute('PRAGMA user_version = 2;');
+    }
+    if (currentVersion < 3) {
+      _migrateV3AdvertisementsAndAdmin(db);
+      db.execute('PRAGMA user_version = 3;');
+    }
+    final walletSchemaMissing = !_tableExists(db, 'VirtualWallets') ||
+        !_tableExists(db, 'VirtualWalletTransactions') ||
+        !_indexExists(db, 'idx_wallet_txn_unique_payment_type');
+    if (currentVersion < 4 || walletSchemaMissing) {
+      _migrateV4VirtualWallet(db);
+      if (currentVersion < 4) {
+        db.execute('PRAGMA user_version = 4;');
+      }
+    }
+    final complaintsSchemaMissing = !_tableExists(db, 'Complaints') ||
+        !_tableExists(db, 'ComplaintStatusHistory') ||
+        !_indexExists(db, 'idx_complaints_resident_id') ||
+        !_indexExists(db, 'idx_complaint_history_complaint_id');
+    if (currentVersion < 5 || complaintsSchemaMissing) {
+      _migrateV5Complaints(db);
+      if (currentVersion < 5) {
+        db.execute('PRAGMA user_version = 5;');
+      }
+    }
+    final v6Missing = !_columnExists(db, 'Complaints', 'provider_id') ||
+        !_columnExists(db, 'Complaints', 'subscription_id') ||
+        !_indexExists(db, 'idx_complaints_provider_id');
+    if (currentVersion < 6 || v6Missing) {
+      _migrateV6ComplaintsProviderWorkflow(db);
+      if (currentVersion < 6) {
+        db.execute('PRAGMA user_version = 6;');
+      }
+    }
+    final emergencyMissing = !_tableExists(db, 'EmergencyContacts');
+    if (currentVersion < 7 || emergencyMissing) {
+      _migrateV7EmergencyContacts(db);
+      if (currentVersion < 7) {
+        db.execute('PRAGMA user_version = 7;');
+      }
+    }
+    final priceRevMissing = !_tableExists(db, 'ServicePriceRevisions') ||
+        !_indexExists(db, 'idx_price_rev_offering_date');
+    if (currentVersion < 8 || priceRevMissing) {
+      _migrateV8ServicePriceRevisions(db);
+      if (currentVersion < 8) {
+        db.execute('PRAGMA user_version = 8;');
+      }
+    }
+    final visibilityMissing =
+        (_tableExists(db, 'DeliveryRatings') &&
+            !_columnExists(db, 'DeliveryRatings', 'is_public')) ||
+        (_tableExists(db, 'SubscriptionTerminationRequests') &&
+            !_columnExists(
+              db,
+              'SubscriptionTerminationRequests',
+              'is_public',
+            ));
+    if (currentVersion < 9 || visibilityMissing) {
+      _migrateV9FeedbackVisibility(db);
+      if (currentVersion < 9) {
+        db.execute('PRAGMA user_version = 9;');
+      }
+    }
+    final altProdMissing =
+        !_tableExists(db, 'AlternativeProductSuggestions') ||
+        !_indexExists(db, 'idx_alt_prod_req_date');
+    if (currentVersion < 10 || altProdMissing) {
+      _migrateV10AlternativeProductSuggestions(db);
+      if (currentVersion < 10) {
+        db.execute('PRAGMA user_version = 10;');
+      }
+    }
+    final announcementsMissing = !_tableExists(db, 'Announcements');
+    if (currentVersion < 11 || announcementsMissing) {
+      _migrateV11Announcements(db);
+      if (currentVersion < 11) {
+        db.execute('PRAGMA user_version = 11;');
+      }
+    }
+    // Restart-safe lazy transition: apply any scheduled price revisions due on
+    // or before the shared App Clock date without modifying historical payments.
+    PriceRevisionsHandler.applyDuePriceRevisions(db);
+  }
+
+  /// Non-destructive v11 migration: adds `Announcements` for Admin-published
+  /// community announcements targeted to Everyone, Specific People, or Specific
+  /// Group (Block / Floor / Service Subscription). Admin UI & APIs remain gated
+  /// by the existing `enableAdvertisementFeature` / `isAdsFeatureEnabled` flag.
+  void _migrateV11Announcements(Database db) {
+    db.execute('BEGIN IMMEDIATE;');
+    try {
+      db.execute('''
+        CREATE TABLE IF NOT EXISTS Announcements (
+          announcement_id INTEGER PRIMARY KEY AUTOINCREMENT,
+          created_by_user_id INTEGER NOT NULL,
+          title TEXT NOT NULL,
+          description TEXT NOT NULL,
+          audience_type TEXT NOT NULL CHECK (
+            audience_type IN ('everyone', 'specific_people', 'specific_group')
+          ),
+          target_role TEXT NOT NULL DEFAULT 'ALL' CHECK (
+            target_role IN ('RESIDENT', 'PROVIDER', 'ALL')
+          ),
+          target_user_ids_json TEXT,
+          group_type TEXT CHECK (
+            group_type IS NULL OR group_type IN ('block', 'floor', 'service')
+          ),
+          group_value TEXT,
+          created_at TEXT NOT NULL,
+          FOREIGN KEY (created_by_user_id) REFERENCES Users(user_id)
+        );
+      ''');
+      db.execute(
+        'CREATE INDEX IF NOT EXISTS idx_announcements_created '
+        'ON Announcements(created_at DESC, announcement_id DESC);',
+      );
+      db.execute('COMMIT;');
+    } catch (e) {
+      try {
+        db.execute('ROLLBACK;');
+      } catch (_) {}
+      rethrow;
+    }
+  }
+
+  /// Non-destructive v10 migration: adds `AlternativeProductSuggestions` for
+  /// generic same-category alternative product approval per `(request_id, delivery_date)`.
+  /// Strictly Service Provider & Resident only (zero Admin involvement).
+  void _migrateV10AlternativeProductSuggestions(Database db) {
+    db.execute('BEGIN IMMEDIATE;');
+    try {
+      db.execute('''
+        CREATE TABLE IF NOT EXISTS AlternativeProductSuggestions (
+          suggestion_id INTEGER PRIMARY KEY AUTOINCREMENT,
+          request_id INTEGER NOT NULL,
+          delivery_date TEXT NOT NULL,
+          provider_user_id INTEGER NOT NULL,
+          resident_id INTEGER NOT NULL,
+          service_category TEXT NOT NULL,
+          original_sub_service_id INTEGER NOT NULL,
+          original_product_name TEXT NOT NULL,
+          alternative_sub_service_id INTEGER,
+          alternative_product_name TEXT NOT NULL,
+          quantity REAL NOT NULL,
+          price_unit TEXT,
+          original_price REAL NOT NULL,
+          alternative_price REAL NOT NULL CHECK (alternative_price >= 0),
+          price_difference REAL NOT NULL,
+          explanation TEXT,
+          status TEXT NOT NULL DEFAULT 'Pending' CHECK (
+            status IN ('Pending', 'Approved', 'Rejected')
+          ),
+          created_at TEXT NOT NULL,
+          responded_at TEXT,
+          FOREIGN KEY (request_id) REFERENCES ServiceRequests(request_id),
+          FOREIGN KEY (original_sub_service_id) REFERENCES SubService(Id),
+          FOREIGN KEY (provider_user_id) REFERENCES Users(user_id),
+          FOREIGN KEY (resident_id) REFERENCES Users(user_id)
+        );
+      ''');
+      db.execute(
+        'CREATE UNIQUE INDEX IF NOT EXISTS idx_alt_prod_req_date '
+        'ON AlternativeProductSuggestions(request_id, delivery_date) '
+        "WHERE status IN ('Pending', 'Approved');",
+      );
+      db.execute(
+        'CREATE INDEX IF NOT EXISTS idx_alt_prod_resident '
+        'ON AlternativeProductSuggestions(resident_id, delivery_date DESC);',
+      );
+      db.execute('COMMIT;');
+    } catch (e) {
+      try {
+        db.execute('ROLLBACK;');
+      } catch (_) {}
+      rethrow;
+    }
+  }
+
+  /// Non-destructive v9 migration: adds `is_public INTEGER NOT NULL DEFAULT 1`
+  /// to `DeliveryRatings` and `SubscriptionTerminationRequests` so written
+  /// feedback supports Public/Private visibility while all existing records
+  /// remain intact and default to Public. Numerical rating calculations are
+  /// unchanged and always include all eligible ratings.
+  void _migrateV9FeedbackVisibility(Database db) {
+    db.execute('BEGIN IMMEDIATE;');
+    try {
+      if (_tableExists(db, 'DeliveryRatings') &&
+          !_columnExists(db, 'DeliveryRatings', 'is_public')) {
+        db.execute(
+          'ALTER TABLE DeliveryRatings ADD COLUMN is_public INTEGER NOT NULL DEFAULT 1;',
+        );
+      }
+      if (_tableExists(db, 'SubscriptionTerminationRequests') &&
+          !_columnExists(
+            db,
+            'SubscriptionTerminationRequests',
+            'is_public',
+          )) {
+        db.execute(
+          'ALTER TABLE SubscriptionTerminationRequests ADD COLUMN is_public INTEGER NOT NULL DEFAULT 1;',
+        );
+      }
+      db.execute('COMMIT;');
+    } catch (e) {
+      try {
+        db.execute('ROLLBACK;');
+      } catch (_) {}
+      rethrow;
+    }
+  }
+
+  /// Non-destructive v8 migration: adds `ServicePriceRevisions` for reusable
+  /// effective-date price announcements across ALL service categories.
+  /// Strictly Service Provider & Resident only (zero Admin involvement).
+  void _migrateV8ServicePriceRevisions(Database db) {
+    db.execute('BEGIN IMMEDIATE;');
+    try {
+      db.execute('''
+        CREATE TABLE IF NOT EXISTS ServicePriceRevisions (
+          revision_id INTEGER PRIMARY KEY AUTOINCREMENT,
+          provider_user_id INTEGER NOT NULL,
+          provider_offering_id INTEGER NOT NULL,
+          subservice_id INTEGER NOT NULL,
+          previous_price REAL NOT NULL,
+          new_price REAL NOT NULL CHECK (new_price > 0),
+          effective_date TEXT NOT NULL,
+          status TEXT NOT NULL DEFAULT 'Scheduled' CHECK (
+            status IN ('Scheduled', 'Applied', 'Superseded')
+          ),
+          note TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          FOREIGN KEY (provider_user_id) REFERENCES Users(user_id),
+          FOREIGN KEY (provider_offering_id) REFERENCES ServiceProviders(provider_id),
+          FOREIGN KEY (subservice_id) REFERENCES SubService(Id)
+        );
+      ''');
+      db.execute(
+        'CREATE INDEX IF NOT EXISTS idx_price_rev_offering_date '
+        'ON ServicePriceRevisions(provider_offering_id, effective_date DESC);',
+      );
+      db.execute(
+        'CREATE INDEX IF NOT EXISTS idx_price_rev_provider '
+        'ON ServicePriceRevisions(provider_user_id, effective_date DESC);',
+      );
+      db.execute('COMMIT;');
+    } catch (e) {
+      try {
+        db.execute('ROLLBACK;');
+      } catch (_) {}
+      rethrow;
+    }
+  }
+
+  /// Non-destructive v7 migration: adds `EmergencyContacts` (one primary
+  /// alternative contact per Resident for assigned Service Providers only).
+  /// Zero Admin involvement. Does NOT alter any existing tables or records.
+  void _migrateV7EmergencyContacts(Database db) {
+    db.execute('BEGIN IMMEDIATE;');
+    try {
+      db.execute('''
+        CREATE TABLE IF NOT EXISTS EmergencyContacts (
+          contact_id INTEGER PRIMARY KEY AUTOINCREMENT,
+          resident_id INTEGER NOT NULL UNIQUE,
+          contact_name TEXT NOT NULL,
+          phone_number TEXT NOT NULL,
+          relationship TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          FOREIGN KEY (resident_id) REFERENCES Users(user_id) ON DELETE CASCADE
+        );
+      ''');
+      db.execute(
+        'CREATE INDEX IF NOT EXISTS idx_emergency_contacts_resident_id '
+        'ON EmergencyContacts(resident_id);',
+      );
+      db.execute('COMMIT;');
+    } catch (e) {
+      try {
+        db.execute('ROLLBACK;');
+      } catch (_) {}
+      rethrow;
+    }
+  }
+
+  bool _columnExists(Database db, String tableName, String columnName) {
+    final rows = db.select('PRAGMA table_info($tableName);');
+    return rows.any(
+      (r) =>
+          (r['name'] ?? '').toString().toLowerCase() ==
+          columnName.toLowerCase(),
+    );
+  }
+
+  /// Non-destructive v6 migration: extends `Complaints` & `ComplaintStatusHistory`
+  /// to support real subscription/service/provider assignment, `Accepted` status,
+  /// provider remarks, rejection reason, and response timestamp while preserving
+  /// all existing complaint rows and status history.
+  void _migrateV6ComplaintsProviderWorkflow(Database db) {
+    db.execute('PRAGMA foreign_keys = OFF;');
+    db.execute('BEGIN IMMEDIATE;');
+    try {
+      db.execute('''
+        CREATE TABLE IF NOT EXISTS Complaints_v6 (
+          complaint_id INTEGER PRIMARY KEY AUTOINCREMENT,
+          complaint_code TEXT NOT NULL UNIQUE,
+          resident_id INTEGER NOT NULL,
+          subscription_id INTEGER,
+          service_id INTEGER,
+          provider_id INTEGER,
+          delivery_id INTEGER,
+          complaint_type TEXT NOT NULL,
+          description TEXT NOT NULL,
+          photo_path TEXT NOT NULL,
+          status TEXT NOT NULL DEFAULT 'Submitted' CHECK (
+            status IN ('Submitted', 'Accepted', 'Under Review', 'In Progress', 'Resolved', 'Rejected')
+          ),
+          provider_remarks TEXT,
+          rejection_reason TEXT,
+          provider_responded_at TEXT,
+          admin_remarks TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          FOREIGN KEY (resident_id) REFERENCES Users(user_id),
+          FOREIGN KEY (subscription_id) REFERENCES ServiceRequests(request_id),
+          FOREIGN KEY (service_id) REFERENCES SubService(Id),
+          FOREIGN KEY (provider_id) REFERENCES Users(user_id),
+          FOREIGN KEY (delivery_id) REFERENCES DeliveryAttendances(attendance_id)
+        );
+      ''');
+
+      if (_tableExists(db, 'Complaints')) {
+        final hasSub = _columnExists(db, 'Complaints', 'subscription_id');
+        final hasSvc = _columnExists(db, 'Complaints', 'service_id');
+        final hasProv = _columnExists(db, 'Complaints', 'provider_id');
+        final hasPrem = _columnExists(db, 'Complaints', 'provider_remarks');
+        final hasRej = _columnExists(db, 'Complaints', 'rejection_reason');
+        final hasResp =
+            _columnExists(db, 'Complaints', 'provider_responded_at');
+        db.execute('''
+          INSERT OR IGNORE INTO Complaints_v6 (
+            complaint_id, complaint_code, resident_id,
+            subscription_id, service_id, provider_id,
+            delivery_id, complaint_type, description, photo_path,
+            status, provider_remarks, rejection_reason, provider_responded_at,
+            admin_remarks, created_at, updated_at
+          )
+          SELECT
+            complaint_id, complaint_code, resident_id,
+            ${hasSub ? 'subscription_id' : 'NULL'},
+            ${hasSvc ? 'service_id' : 'NULL'},
+            ${hasProv ? 'provider_id' : 'NULL'},
+            delivery_id, complaint_type, description, photo_path,
+            status,
+            ${hasPrem ? 'provider_remarks' : 'NULL'},
+            ${hasRej ? 'rejection_reason' : 'NULL'},
+            ${hasResp ? 'provider_responded_at' : 'NULL'},
+            admin_remarks, created_at, updated_at
+          FROM Complaints;
+        ''');
+        db.execute('DROP TABLE Complaints;');
+      }
+      db.execute('ALTER TABLE Complaints_v6 RENAME TO Complaints;');
+
+      db.execute('''
+        CREATE TABLE IF NOT EXISTS ComplaintStatusHistory_v6 (
+          history_id INTEGER PRIMARY KEY AUTOINCREMENT,
+          complaint_id INTEGER NOT NULL,
+          previous_status TEXT,
+          new_status TEXT NOT NULL CHECK (
+            new_status IN ('Submitted', 'Accepted', 'Under Review', 'In Progress', 'Resolved', 'Rejected')
+          ),
+          remarks TEXT,
+          updated_by INTEGER NOT NULL,
+          created_at TEXT NOT NULL,
+          FOREIGN KEY (complaint_id) REFERENCES Complaints(complaint_id) ON DELETE CASCADE,
+          FOREIGN KEY (updated_by) REFERENCES Users(user_id)
+        );
+      ''');
+
+      if (_tableExists(db, 'ComplaintStatusHistory')) {
+        db.execute('''
+          INSERT OR IGNORE INTO ComplaintStatusHistory_v6 (
+            history_id, complaint_id, previous_status, new_status,
+            remarks, updated_by, created_at
+          )
+          SELECT
+            history_id, complaint_id, previous_status, new_status,
+            remarks, updated_by, created_at
+          FROM ComplaintStatusHistory;
+        ''');
+        db.execute('DROP TABLE ComplaintStatusHistory;');
+      }
+      db.execute(
+        'ALTER TABLE ComplaintStatusHistory_v6 RENAME TO ComplaintStatusHistory;',
+      );
+
+      db.execute(
+        'CREATE INDEX IF NOT EXISTS idx_complaints_resident_id '
+        'ON Complaints(resident_id, created_at DESC);',
+      );
+      db.execute(
+        'CREATE INDEX IF NOT EXISTS idx_complaints_provider_id '
+        'ON Complaints(provider_id, created_at DESC);',
+      );
+      db.execute(
+        'CREATE INDEX IF NOT EXISTS idx_complaints_status_type '
+        'ON Complaints(status, complaint_type);',
+      );
+      db.execute(
+        'CREATE INDEX IF NOT EXISTS idx_complaint_history_complaint_id '
+        'ON ComplaintStatusHistory(complaint_id, history_id ASC);',
+      );
+
+      db.execute('COMMIT;');
+    } catch (e) {
+      try {
+        db.execute('ROLLBACK;');
+      } catch (_) {}
+      rethrow;
+    } finally {
+      db.execute('PRAGMA foreign_keys = ON;');
+    }
+  }
+
+  /// Non-destructive v5 migration: adds Resident Delivery Complaint Management
+  /// tables (`Complaints` and `ComplaintStatusHistory`) with foreign keys and
+  /// indexes. Does NOT modify, delete, or reset any existing tables or records.
+  void _migrateV5Complaints(Database db) {
+    db.execute('BEGIN IMMEDIATE;');
+    try {
+      db.execute('''
+        CREATE TABLE IF NOT EXISTS Complaints (
+          complaint_id INTEGER PRIMARY KEY AUTOINCREMENT,
+          complaint_code TEXT NOT NULL UNIQUE,
+          resident_id INTEGER NOT NULL,
+          delivery_id INTEGER,
+          complaint_type TEXT NOT NULL CHECK (
+            complaint_type IN ('Spoiled Milk', 'Damaged Newspaper')
+          ),
+          description TEXT NOT NULL,
+          photo_path TEXT NOT NULL,
+          status TEXT NOT NULL DEFAULT 'Submitted' CHECK (
+            status IN ('Submitted', 'Under Review', 'In Progress', 'Resolved', 'Rejected')
+          ),
+          admin_remarks TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          FOREIGN KEY (resident_id) REFERENCES Users(user_id),
+          FOREIGN KEY (delivery_id) REFERENCES DeliveryAttendances(attendance_id)
+        );
+      ''');
+
+      db.execute('''
+        CREATE TABLE IF NOT EXISTS ComplaintStatusHistory (
+          history_id INTEGER PRIMARY KEY AUTOINCREMENT,
+          complaint_id INTEGER NOT NULL,
+          previous_status TEXT,
+          new_status TEXT NOT NULL CHECK (
+            new_status IN ('Submitted', 'Under Review', 'In Progress', 'Resolved', 'Rejected')
+          ),
+          remarks TEXT,
+          updated_by INTEGER NOT NULL,
+          created_at TEXT NOT NULL,
+          FOREIGN KEY (complaint_id) REFERENCES Complaints(complaint_id) ON DELETE CASCADE,
+          FOREIGN KEY (updated_by) REFERENCES Users(user_id)
+        );
+      ''');
+
+      db.execute(
+        'CREATE INDEX IF NOT EXISTS idx_complaints_resident_id '
+        'ON Complaints(resident_id, created_at DESC);',
+      );
+      db.execute(
+        'CREATE INDEX IF NOT EXISTS idx_complaints_status_type '
+        'ON Complaints(status, complaint_type);',
+      );
+      db.execute(
+        'CREATE INDEX IF NOT EXISTS idx_complaint_history_complaint_id '
+        'ON ComplaintStatusHistory(complaint_id, history_id ASC);',
+      );
+
+      db.execute('COMMIT;');
+    } catch (e) {
+      try {
+        db.execute('ROLLBACK;');
+      } catch (_) {}
+      rethrow;
+    }
+  }
+
+  /// Non-destructive v4 migration: adds local offline Virtual Wallet tables
+  /// for Provider advertisement payments. Does NOT alter or charge any existing
+  /// users, service billing, advertisement requests, or older payment records.
+  void _migrateV4VirtualWallet(Database db) {
+    db.execute('PRAGMA foreign_keys = OFF;');
+    db.execute('BEGIN IMMEDIATE;');
+    try {
+      db.execute('''
+        CREATE TABLE IF NOT EXISTS VirtualWallets (
+          wallet_id INTEGER PRIMARY KEY AUTOINCREMENT,
+          user_id INTEGER NOT NULL UNIQUE,
+          balance REAL NOT NULL DEFAULT 0 CHECK (balance >= 0),
+          updated_at TEXT NOT NULL,
+          FOREIGN KEY (user_id) REFERENCES Users(user_id)
+        );
+      ''');
+
+      db.execute('''
+        CREATE TABLE IF NOT EXISTS VirtualWalletTransactions (
+          txn_id INTEGER PRIMARY KEY AUTOINCREMENT,
+          user_id INTEGER NOT NULL,
+          ad_request_id INTEGER,
+          ad_payment_id INTEGER,
+          txn_type TEXT NOT NULL CHECK (txn_type IN ('TOP_UP', 'AD_PAYMENT_HOLD', 'AD_PAYMENT_REFUND')),
+          amount REAL NOT NULL CHECK (amount > 0),
+          balance_after REAL NOT NULL CHECK (balance_after >= 0),
+          note TEXT,
+          created_at TEXT NOT NULL,
+          FOREIGN KEY (user_id) REFERENCES Users(user_id),
+          FOREIGN KEY (ad_request_id) REFERENCES AdvertisementRequests(ad_request_id),
+          FOREIGN KEY (ad_payment_id) REFERENCES AdvertisementPayments(ad_payment_id)
+        );
+      ''');
+
+      db.execute('''
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_wallet_txn_unique_payment_type
+        ON VirtualWalletTransactions (ad_payment_id, txn_type)
+        WHERE ad_payment_id IS NOT NULL;
+      ''');
+
+      final fkErrors = db.select('PRAGMA foreign_key_check;');
+      if (fkErrors.isNotEmpty) {
+        throw StateError('Foreign key violation during v4 migration: $fkErrors');
+      }
+      db.execute('COMMIT;');
+    } catch (e) {
+      try {
+        db.execute('ROLLBACK;');
+      } catch (_) {}
+      rethrow;
+    } finally {
+      db.execute('PRAGMA foreign_keys = ON;');
+    }
+  }
+
+  /// Non-destructive migration v3:
+  /// 1. Expands Users.role CHECK constraint to allow 'ADMIN' (preserving all rows).
+  /// 2. Expands Notifications.notification_type CHECK constraint for ad events (preserving all rows).
+  /// 3. Creates AdSettings, AdvertisementRequests, AdvertisementPayments, AdvertisementDailyViews.
+  /// 4. Seeds the single local FYP demo Admin account (idempotent).
+  void _migrateV3AdvertisementsAndAdmin(Database db) {
+    db.execute('PRAGMA foreign_keys = OFF;');
+    db.execute('BEGIN IMMEDIATE;');
+    try {
+      // 1. Rebuild Users table to allow ADMIN role without losing any existing users.
+      db.execute('''
+        CREATE TABLE Users_v3 (
+          user_id INTEGER PRIMARY KEY AUTOINCREMENT,
+          user_name TEXT NOT NULL,
+          user_email TEXT NOT NULL UNIQUE,
+          user_password TEXT NOT NULL,
+          gender TEXT,
+          contact_no TEXT,
+          role TEXT NOT NULL CHECK (UPPER(role) IN ('RESIDENT', 'PROVIDER', 'ADMIN')),
+          service_name TEXT,
+          user_image TEXT
+        );
+      ''');
+      db.execute('''
+        INSERT INTO Users_v3 (
+          user_id, user_name, user_email, user_password, gender, contact_no, role, service_name, user_image
+        )
+        SELECT user_id, user_name, user_email, user_password, gender, contact_no, role, service_name, user_image
+        FROM Users;
+      ''');
+      db.execute('DROP TABLE Users;');
+      db.execute('ALTER TABLE Users_v3 RENAME TO Users;');
+
+      // 2. Rebuild Notifications table to allow Advertisement notification types.
+      db.execute('''
+        CREATE TABLE Notifications_v3 (
+          notification_id INTEGER PRIMARY KEY AUTOINCREMENT,
+          user_id INTEGER NOT NULL,
+          request_id INTEGER,
+          friend_request_id INTEGER,
+          notification_type TEXT NOT NULL CHECK (
+            notification_type IN (
+              'FriendAccepted', 'FriendRequest',
+              'RequestPending', 'RequestAccepted', 'RequestRejected',
+              'ExtraServiceDateCancelled', 'ExtraCancelled',
+              'ServiceStarted', 'ServiceArrived', 'ServiceCompleted', 'ServiceUnable',
+              'ServicePaused', 'ServiceResumed',
+              'AlternativeCancelled', 'AlternativeRejected', 'AlternativeAccepted',
+              'AlternativeAssigned', 'AlternativeProposed', 'AlternativeExpired',
+              'ResidentMessage', 'ResidentMessageSent',
+              'ProviderNear', 'ProviderLeft',
+              'TerminationRequested', 'TerminationApproved', 'TerminationRejected',
+              'AttendanceConfirmed', 'AttendanceDisputed', 'AttendanceAutoConfirmed',
+              'AdRequestSubmitted', 'AdPaymentRequested', 'AdPaymentSubmitted',
+              'AdActivated', 'AdRejected', 'AdPaymentRejected'
+            )
+          ),
+          title TEXT NOT NULL,
+          message TEXT NOT NULL,
+          is_read INTEGER NOT NULL DEFAULT 0 CHECK (is_read IN (0, 1)),
+          created_at TEXT NOT NULL DEFAULT (datetime('now')),
+          service_date TEXT,
+          sender_user_id INTEGER,
+          related_notification_id INTEGER,
+          FOREIGN KEY (user_id) REFERENCES Users(user_id)
+        );
+      ''');
+      db.execute('''
+        INSERT INTO Notifications_v3 (
+          notification_id, user_id, request_id, friend_request_id, notification_type,
+          title, message, is_read, created_at, service_date, sender_user_id, related_notification_id
+        )
+        SELECT
+          notification_id, user_id, request_id, friend_request_id, notification_type,
+          title, message, is_read, created_at, service_date, sender_user_id, related_notification_id
+        FROM Notifications;
+      ''');
+      db.execute('DROP TABLE Notifications;');
+      db.execute('ALTER TABLE Notifications_v3 RENAME TO Notifications;');
+
+      // 3. New advertisement tables (kept strictly separate from normal Payments/billing).
+      db.execute('''
+        CREATE TABLE IF NOT EXISTS AdSettings (
+          settings_id INTEGER PRIMARY KEY CHECK (settings_id = 1),
+          price_per_day REAL,
+          daily_display_limit INTEGER NOT NULL DEFAULT 2 CHECK (daily_display_limit >= 1),
+          updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+          updated_by_admin_id INTEGER,
+          FOREIGN KEY (updated_by_admin_id) REFERENCES Users(user_id)
+        );
+      ''');
+      db.execute('''
+        INSERT OR IGNORE INTO AdSettings (settings_id, price_per_day, daily_display_limit)
+        VALUES (1, NULL, 2);
+      ''');
+
+      db.execute('''
+        CREATE TABLE IF NOT EXISTS AdvertisementRequests (
+          ad_request_id INTEGER PRIMARY KEY AUTOINCREMENT,
+          provider_user_id INTEGER NOT NULL,
+          provider_offering_id INTEGER NOT NULL,
+          subservice_id INTEGER NOT NULL,
+          duration_days INTEGER NOT NULL CHECK (duration_days >= 1),
+          rate_per_day_snapshot REAL NOT NULL CHECK (rate_per_day_snapshot > 0),
+          calculated_amount REAL NOT NULL CHECK (calculated_amount > 0),
+          final_amount REAL,
+          admin_message TEXT,
+          status TEXT NOT NULL DEFAULT 'Pending Admin Review',
+          activated_at TEXT,
+          expires_at TEXT,
+          created_at TEXT NOT NULL DEFAULT (datetime('now')),
+          updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+          FOREIGN KEY (provider_user_id) REFERENCES Users(user_id),
+          FOREIGN KEY (provider_offering_id) REFERENCES ServiceProviders(provider_id),
+          FOREIGN KEY (subservice_id) REFERENCES SubService(Id)
+        );
+      ''');
+
+      db.execute('''
+        CREATE TABLE IF NOT EXISTS AdvertisementPayments (
+          ad_payment_id INTEGER PRIMARY KEY AUTOINCREMENT,
+          ad_request_id INTEGER NOT NULL,
+          provider_user_id INTEGER NOT NULL,
+          amount REAL NOT NULL CHECK (amount > 0),
+          payment_mode TEXT NOT NULL DEFAULT 'SIMULATED',
+          status TEXT NOT NULL DEFAULT 'Submitted',
+          admin_note TEXT,
+          submitted_at TEXT NOT NULL DEFAULT (datetime('now')),
+          reviewed_at TEXT,
+          FOREIGN KEY (ad_request_id) REFERENCES AdvertisementRequests(ad_request_id),
+          FOREIGN KEY (provider_user_id) REFERENCES Users(user_id)
+        );
+      ''');
+
+      db.execute('''
+        CREATE TABLE IF NOT EXISTS AdvertisementDailyViews (
+          view_id INTEGER PRIMARY KEY AUTOINCREMENT,
+          ad_request_id INTEGER NOT NULL,
+          resident_user_id INTEGER NOT NULL,
+          view_date TEXT NOT NULL,
+          view_count INTEGER NOT NULL DEFAULT 0 CHECK (view_count >= 0),
+          updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+          UNIQUE (ad_request_id, resident_user_id, view_date),
+          FOREIGN KEY (ad_request_id) REFERENCES AdvertisementRequests(ad_request_id),
+          FOREIGN KEY (resident_user_id) REFERENCES Users(user_id)
+        );
+      ''');
+
+      // 4. Seed the fixed local FYP demo Admin account if not already present.
+      final existingAdmin = db.select(
+        'SELECT user_id FROM Users WHERE LOWER(user_email) = LOWER(?) LIMIT 1;',
+        [kFypDemoAdminEmail],
+      );
+      if (existingAdmin.isEmpty) {
+        final adminHash = PasswordHashHelper.hashPassword(kFypDemoAdminPassword);
+        db.execute(
+          '''
+          INSERT INTO Users (user_name, user_email, user_password, gender, contact_no, role)
+          VALUES ('Demo Admin', ?, ?, 'Other', '0000000000', 'ADMIN');
+          ''',
+          [kFypDemoAdminEmail, adminHash],
+        );
+      }
+
+      // Verify foreign keys after table rebuilds before committing.
+      final fkViolations = db.select('PRAGMA foreign_key_check;');
+      if (fkViolations.isNotEmpty) {
+        throw StateError('Foreign key check failed during v3 migration: $fkViolations');
+      }
+
+      db.execute('COMMIT;');
+    } catch (e) {
+      try {
+        db.execute('ROLLBACK;');
+      } catch (_) {}
+      rethrow;
+    } finally {
+      db.execute('PRAGMA foreign_keys = ON;');
     }
   }
 
@@ -378,6 +1128,7 @@ class LocalDatabaseManager {
           rater_role TEXT NOT NULL CHECK (rater_role IN ('RESIDENT', 'PROVIDER')),
           stars INTEGER NOT NULL CHECK (stars BETWEEN 1 AND 5),
           comment TEXT,
+          is_public INTEGER NOT NULL DEFAULT 1,
           created_at TEXT NOT NULL DEFAULT (datetime('now')),
           updated_at TEXT NOT NULL DEFAULT (datetime('now')),
           CHECK (rater_user_id <> ratee_user_id),
@@ -404,6 +1155,7 @@ class LocalDatabaseManager {
           recipient_role TEXT NOT NULL,
           reason TEXT NOT NULL,
           comment TEXT,
+          is_public INTEGER NOT NULL DEFAULT 1,
           status TEXT NOT NULL DEFAULT 'Pending',
           paused_from_date TEXT NOT NULL,
           created_at TEXT NOT NULL DEFAULT (datetime('now')),
@@ -651,6 +1403,18 @@ class LocalDatabaseManager {
     'AppSettings',
     'ResidentOutOfStation',
     'ResidentGarbageSkipRequests',
+    'AdSettings',
+    'AdvertisementRequests',
+    'AdvertisementPayments',
+    'AdvertisementDailyViews',
+    'VirtualWallets',
+    'VirtualWalletTransactions',
+    'Complaints',
+    'ComplaintStatusHistory',
+    'EmergencyContacts',
+    'ServicePriceRevisions',
+    'AlternativeProductSuggestions',
+    'Announcements',
   ];
 
   /// Exports the entire SQLite database as a JSON string for external backup

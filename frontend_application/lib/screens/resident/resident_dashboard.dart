@@ -1,20 +1,26 @@
 import 'package:flutter/material.dart';
 
+import '../../models/resident_service_model.dart';
+import '../../services/ad_feature_config.dart';
 import '../../services/api_service.dart';
 import '../../services/app_clock_service.dart';
 import '../../services/global.dart';
 import '../../services/provider_tracking_service.dart';
 import '../../services/service_schedule_helper.dart';
 import '../common/alternative_service_screen.dart';
+import '../common/announcements_feed_screen.dart';
 import '../common/profile_screen.dart';
 import '../../widgets/app_clock_chip.dart';
 import '../../widgets/delivery_confirmation_card.dart';
 import '../../widgets/profile_avatar.dart';
+import '../../widgets/promoted_service_card.dart';
 import '../../widgets/rating_dialog.dart';
 import '../../widgets/text_input_dialog.dart';
 import 'resident_calendar_payment.dart';
 import 'resident_location.dart';
 import 'resident_notifications.dart';
+import 'resident_complaints_screen.dart';
+import 'resident_search_providers.dart';
 import 'resident_service_details.dart';
 import 'resident_services.dart';
 import 'resident_shift_deliveries.dart';
@@ -53,6 +59,9 @@ class _ResidentDashboardState extends State<ResidentDashboard> {
   int unreadNotificationCount = 0;
   List<Map<String, dynamic>> pendingConfirmations = [];
   final Set<String> _confirmingKeys = <String>{};
+  List<Map<String, dynamic>> _promotedAds = [];
+  final Set<int> _countedAdIdsThisScreen = <int>{};
+  final Set<String> _expandedAddressKeys = <String>{};
 
   @override
   void initState() {
@@ -62,6 +71,7 @@ class _ResidentDashboardState extends State<ResidentDashboard> {
     loadResidentServices();
     loadUnreadNotificationCount();
     loadPendingConfirmations();
+    _loadPromotedAds();
   }
 
   @override
@@ -75,7 +85,83 @@ class _ResidentDashboardState extends State<ResidentDashboard> {
     loadResidentServices();
     loadUnreadNotificationCount();
     loadPendingConfirmations();
+    _loadPromotedAds();
     setState(() {});
+  }
+
+  Future<void> _loadPromotedAds() async {
+    if (!isAdsFeatureEnabled) {
+      if (mounted) setState(() => _promotedAds = []);
+      return;
+    }
+    final residentId = currentUser?.userId;
+    if (residentId == null) return;
+    try {
+      final getter = widget.apiGet ??
+          (e, {queryParameters}) =>
+              ApiService.get(e, queryParameters: queryParameters);
+      final res = await getter(
+        '/api/ads/eligible',
+        queryParameters: {'resident_id': '$residentId'},
+      );
+      if (!mounted) return;
+      final list = res is Map && res['ads'] is List
+          ? (res['ads'] as List)
+              .whereType<Map>()
+              .map((e) => Map<String, dynamic>.from(e))
+              .toList()
+          : <Map<String, dynamic>>[];
+      setState(() => _promotedAds = list);
+    } catch (_) {
+      // Non-blocking: ads should never break the Resident Dashboard.
+    }
+  }
+
+  Future<void> _recordPromotedAdView(Map<String, dynamic> ad) async {
+    final adId = int.tryParse((ad['ad_request_id'] ?? '').toString());
+    final residentId = currentUser?.userId;
+    if (adId == null || residentId == null || !isAdsFeatureEnabled) return;
+    if (_countedAdIdsThisScreen.contains(adId)) return;
+    _countedAdIdsThisScreen.add(adId);
+    try {
+      final poster = widget.apiPost ??
+          (e, {body, headers}) =>
+              ApiService.post(e, body: body, headers: headers);
+      await poster(
+        '/api/ads/requests/$adId/view',
+        body: {'resident_user_id': residentId},
+        headers: {'x-user-id': '$residentId'},
+      );
+    } catch (_) {
+      // Ignore view-count logging failures silently.
+    }
+  }
+
+  void _openPromotedService(Map<String, dynamic> ad) {
+    final subId = int.tryParse((ad['subservice_id'] ?? '').toString()) ?? 0;
+    final svcName = (ad['service_name'] ?? 'Service').toString();
+    final subName = (ad['subservice_name'] ?? svcName).toString();
+    final provName = (ad['provider_name'] ?? 'Provider').toString();
+    final price = (ad['unit_price'] ?? '0').toString();
+    final serviceModel = ResidentServiceModel(
+      serviceName: svcName,
+      providerName: provName,
+      subserviceId: subId,
+      subService: subName,
+      serviceType: 'Regular',
+      repeatType: 'Weekly',
+      schedule: const [],
+      days: const [],
+      extraServices: const [],
+      price: price,
+      status: 'Active',
+    );
+    Navigator.push(
+      context,
+      MaterialPageRoute(
+        builder: (_) => ResidentSearchProviders(service: serviceModel),
+      ),
+    );
   }
 
   final Set<int> _holdingRequestIds = <int>{};
@@ -464,6 +550,31 @@ class _ResidentDashboardState extends State<ResidentDashboard> {
         foregroundColor: Colors.white,
         centerTitle: true,
         actions: [
+          if (isAdsFeatureEnabled)
+            IconButton(
+              tooltip: 'Announcements',
+              icon: const Icon(Icons.campaign_outlined, color: Colors.white),
+              onPressed: () {
+                Navigator.push(
+                  context,
+                  MaterialPageRoute(
+                    builder: (_) => const AnnouncementsFeedScreen(),
+                  ),
+                );
+              },
+            ),
+          IconButton(
+            tooltip: 'My Complaints',
+            icon: const Icon(Icons.report_problem_outlined, color: Colors.white),
+            onPressed: () {
+              Navigator.push(
+                context,
+                MaterialPageRoute(
+                  builder: (_) => const ResidentComplaintsScreen(),
+                ),
+              );
+            },
+          ),
           IconButton(
             tooltip: 'Notifications',
             icon: Stack(
@@ -797,14 +908,8 @@ class _ResidentDashboardState extends State<ResidentDashboard> {
   }
 
   Widget _buildTodaysServicesSection(String todayFormatted) {
-    return Container(
+    return SizedBox(
       width: double.infinity,
-      padding: const EdgeInsets.all(16),
-      decoration: BoxDecoration(
-        color: const Color(0xFFF8FAFC),
-        borderRadius: BorderRadius.circular(16),
-        border: Border.all(color: Colors.blueGrey.shade100),
-      ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
@@ -890,7 +995,9 @@ class _ResidentDashboardState extends State<ResidentDashboard> {
                     borderRadius: BorderRadius.circular(12),
                   ),
                   child: Text(
-                    '${todayOccurrences.length} Scheduled',
+                    todayOccurrences.length == 1
+                        ? '1 Delivery'
+                        : '${todayOccurrences.length} Deliveries',
                     style: TextStyle(
                       fontSize: 12,
                       fontWeight: FontWeight.bold,
@@ -1047,6 +1154,31 @@ class _ResidentDashboardState extends State<ResidentDashboard> {
             )
           else
             _buildShiftWiseResidentSections(),
+          if (isAdsFeatureEnabled && _promotedAds.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.only(top: 16),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Text(
+                    'Promoted Services Nearby',
+                    style: TextStyle(
+                      fontSize: 16,
+                      fontWeight: FontWeight.bold,
+                      color: Color(0xFF1E293B),
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  for (final ad in _promotedAds)
+                    PromotedServiceCard(
+                      key: ValueKey('dash_ad_${ad['ad_request_id']}'),
+                      ad: ad,
+                      onBecameVisible: () => _recordPromotedAdView(ad),
+                      onViewService: () => _openPromotedService(ad),
+                    ),
+                ],
+              ),
+            ),
         ],
       ),
     );
@@ -1164,6 +1296,52 @@ class _ResidentDashboardState extends State<ResidentDashboard> {
     );
   }
 
+  Widget _cardInfoCell({
+    required IconData icon,
+    required String label,
+    required String value,
+    Widget? leading,
+  }) {
+    return Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Padding(
+          padding: const EdgeInsets.only(top: 1),
+          child: leading ?? Icon(icon, size: 14, color: Colors.blue.shade700),
+        ),
+        const SizedBox(width: 6),
+        Expanded(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                label,
+                style: TextStyle(
+                  fontSize: 10.5,
+                  fontWeight: FontWeight.w600,
+                  color: Colors.blue.shade700,
+                  height: 1.1,
+                ),
+              ),
+              const SizedBox(height: 1),
+              Text(
+                value,
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(
+                  fontSize: 12.5,
+                  fontWeight: FontWeight.w600,
+                  color: Color(0xFF0F172A),
+                  height: 1.25,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+
   Widget _buildResidentWeeklySubscriptionCard(Map<String, dynamic> sub) {
     final serviceName = (sub['service_name'] ?? 'Service').toString();
     final subserviceName = (sub['subservice_name'] ?? '').toString();
@@ -1188,7 +1366,15 @@ class _ResidentDashboardState extends State<ResidentDashboard> {
     final deliveryDays = ServiceScheduleHelper.getDeliveryDays(sub);
     final deliveryDaysStr = deliveryDays.join(', ');
     final shiftStr = ServiceScheduleHelper.getDeliveryShifts(sub);
+    final weeklyTimeWindow = ServiceScheduleHelper.formatTimeWindow(sub);
+    final displayTimeWindow = weeklyTimeWindow.isNotEmpty
+        ? (shiftStr.isNotEmpty &&
+                !weeklyTimeWindow.toLowerCase().contains(shiftStr.toLowerCase())
+            ? '$weeklyTimeWindow ($shiftStr)'
+            : weeklyTimeWindow)
+        : shiftStr;
     final quantityStr = ServiceScheduleHelper.getDeliveryQuantity(sub);
+    final dayQuantities = ServiceScheduleHelper.getAllWeekdayQuantities(sub);
     final extras = ServiceScheduleHelper.getExtraItems(sub, deliveryDays);
 
     return Material(
@@ -1209,19 +1395,19 @@ class _ResidentDashboardState extends State<ResidentDashboard> {
             ),
           ).then((_) => loadResidentServices());
         },
-        borderRadius: BorderRadius.circular(14),
+        borderRadius: BorderRadius.circular(12),
         child: Container(
-          margin: const EdgeInsets.only(bottom: 12),
-          padding: const EdgeInsets.all(13),
+          margin: const EdgeInsets.only(bottom: 10),
+          padding: const EdgeInsets.all(12),
           decoration: BoxDecoration(
             color: Colors.white,
-            borderRadius: BorderRadius.circular(14),
-            border: Border.all(color: const Color(0xFFE2E8F0), width: 1.1),
+            borderRadius: BorderRadius.circular(12),
+            border: Border.all(color: Colors.blue.shade100),
             boxShadow: [
               BoxShadow(
-                color: Colors.black.withValues(alpha: 0.03),
-                blurRadius: 6,
-                offset: const Offset(0, 2),
+                color: Colors.blue.withValues(alpha: 0.06),
+                blurRadius: 4,
+                offset: const Offset(0, 1),
               ),
             ],
           ),
@@ -1232,15 +1418,15 @@ class _ResidentDashboardState extends State<ResidentDashboard> {
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Container(
-                    width: 44,
-                    height: 44,
+                    width: 36,
+                    height: 36,
                     decoration: BoxDecoration(
-                      color: themeColor.withValues(alpha: 0.12),
-                      borderRadius: BorderRadius.circular(12),
+                      color: themeColor.withValues(alpha: 0.1),
+                      borderRadius: BorderRadius.circular(10),
                     ),
-                    child: Icon(iconData, color: themeColor, size: 22),
+                    child: Icon(iconData, color: themeColor, size: 18),
                   ),
-                  const SizedBox(width: 12),
+                  const SizedBox(width: 10),
                   Expanded(
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
@@ -1310,139 +1496,108 @@ class _ResidentDashboardState extends State<ResidentDashboard> {
                             ),
                           ),
                         ],
-                        const SizedBox(height: 3),
-
-                        // Provider Name Row
-                        Row(
-                          children: [
-                            ProfileAvatar(
-                              imageUrl: sub['provider_image']?.toString(),
-                              name: providerName,
-                              radius: 10,
-                            ),
-                            const SizedBox(width: 6),
-                            Expanded(
-                              child: Text(
-                                'Provider: $providerName',
-                                style: TextStyle(
-                                  fontSize: 13,
-                                  color: Colors.grey.shade700,
-                                  fontWeight: FontWeight.w500,
-                                ),
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                              ),
-                            ),
-                          ],
-                        ),
                       ],
                     ),
                   ),
                   const SizedBox(width: 4),
-                  Padding(
-                    padding: const EdgeInsets.only(top: 8),
-                    child: Icon(
-                      Icons.chevron_right_rounded,
-                      color: Colors.grey.shade400,
-                      size: 20,
-                    ),
+                  Icon(
+                    Icons.chevron_right_rounded,
+                    color: Colors.blue.shade400,
+                    size: 20,
                   ),
                 ],
               ),
 
               const SizedBox(height: 10),
               const Divider(height: 1, color: Color(0xFFF1F5F9)),
-              const SizedBox(height: 9),
+              const SizedBox(height: 10),
 
-              // Selected Delivery Weekdays Row
+              // Balanced 2-Column Information Grid
               Row(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Icon(
-                    Icons.event_note_rounded,
-                    size: 15,
-                    color: Colors.blue.shade700,
-                  ),
-                  const SizedBox(width: 6),
-                  const Text(
-                    "Days: ",
-                    style: TextStyle(
-                      fontSize: 12.5,
-                      fontWeight: FontWeight.bold,
-                      color: Color(0xFF334155),
+                  Expanded(
+                    child: _cardInfoCell(
+                      icon: Icons.person_outline_rounded,
+                      label: 'Provider',
+                      value: providerName,
+                      leading: ProfileAvatar(
+                        imageUrl: sub['provider_image']?.toString(),
+                        name: providerName,
+                        radius: 11,
+                      ),
                     ),
                   ),
+                  const SizedBox(width: 12),
                   Expanded(
-                    child: Text(
-                      deliveryDaysStr,
-                      style: TextStyle(
-                        fontSize: 12.5,
-                        fontWeight: FontWeight.w600,
-                        color: Colors.blue.shade900,
-                      ),
+                    child: _cardInfoCell(
+                      icon: Icons.schedule_rounded,
+                      label: 'Delivery Time',
+                      value: displayTimeWindow.isNotEmpty
+                          ? displayTimeWindow
+                          : '—',
                     ),
                   ),
                 ],
               ),
 
-              // Shift and Quantity Badges (if available)
-              if (shiftStr.isNotEmpty || quantityStr.isNotEmpty) ...[
-                const SizedBox(height: 7),
-                Wrap(
-                  spacing: 8,
-                  runSpacing: 4,
+              // Separate Day & Quantity display for all 7 weekdays
+              const SizedBox(height: 10),
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                decoration: BoxDecoration(
+                  color: Colors.blue.shade50.withValues(alpha: 0.45),
+                  borderRadius: BorderRadius.circular(8),
+                  border: Border.all(color: Colors.blue.shade100),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    if (shiftStr.isNotEmpty)
-                      Container(
-                        padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2.5),
-                        decoration: BoxDecoration(
-                          color: const Color(0xFFF8FAFC),
-                          borderRadius: BorderRadius.circular(6),
-                          border: Border.all(color: const Color(0xFFE2E8F0)),
-                        ),
+                    Text(
+                      'Weekly Schedule (Day & Quantity)',
+                      style: TextStyle(
+                        fontSize: 10.5,
+                        fontWeight: FontWeight.bold,
+                        color: Colors.blue.shade800,
+                      ),
+                    ),
+                    const SizedBox(height: 5),
+                    ...dayQuantities.map((dq) {
+                      final isSched = dq['is_scheduled'] == true;
+                      return Padding(
+                        padding: const EdgeInsets.symmetric(vertical: 2),
                         child: Row(
-                          mainAxisSize: MainAxisSize.min,
+                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
                           children: [
-                            Icon(Icons.schedule_rounded, size: 12, color: Colors.blueGrey.shade600),
-                            const SizedBox(width: 4),
                             Text(
-                              "Shift: $shiftStr",
+                              dq['day'].toString(),
                               style: TextStyle(
-                                fontSize: 11.5,
-                                fontWeight: FontWeight.w600,
-                                color: Colors.blueGrey.shade800,
+                                fontSize: 12,
+                                fontWeight:
+                                    isSched ? FontWeight.w600 : FontWeight.w400,
+                                color: isSched
+                                    ? const Color(0xFF0F172A)
+                                    : Colors.grey.shade500,
+                              ),
+                            ),
+                            Text(
+                              dq['quantity'].toString(),
+                              style: TextStyle(
+                                fontSize: 12,
+                                fontWeight:
+                                    isSched ? FontWeight.bold : FontWeight.w400,
+                                color: isSched
+                                    ? Colors.blue.shade800
+                                    : Colors.grey.shade500,
                               ),
                             ),
                           ],
                         ),
-                      ),
-                    if (quantityStr.isNotEmpty)
-                      Container(
-                        padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2.5),
-                        decoration: BoxDecoration(
-                          color: Colors.blue.shade50,
-                          borderRadius: BorderRadius.circular(6),
-                          border: Border.all(color: Colors.blue.shade100),
-                        ),
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Icon(Icons.scale_rounded, size: 12, color: Colors.blue.shade700),
-                            const SizedBox(width: 4),
-                            Text(
-                              "Qty: $quantityStr",
-                              style: TextStyle(
-                                fontSize: 11.5,
-                                fontWeight: FontWeight.bold,
-                                color: Colors.blue.shade800,
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
+                      );
+                    }),
                   ],
                 ),
-              ],
+              ),
 
               // Extra Items Section (if any)
               if (extras.isNotEmpty) ...[
@@ -1630,49 +1785,48 @@ class _ResidentDashboardState extends State<ResidentDashboard> {
   }) {
     final serviceWord = count == 1 ? "Service" : "Services";
 
-    return Container(
-      decoration: BoxDecoration(
-        color: Colors.white,
-        borderRadius: BorderRadius.circular(14),
-        border: Border.all(color: borderColor, width: 1.2),
-        boxShadow: [
-          BoxShadow(
-            color: Colors.black.withValues(alpha: 0.03),
-            blurRadius: 4,
-            offset: const Offset(0, 2),
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        // Shift Section Header with View All action
+        Container(
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+          decoration: BoxDecoration(
+            color: backgroundColor,
+            borderRadius: BorderRadius.circular(10),
+            border: Border.all(color: borderColor.withValues(alpha: 0.6)),
           ),
-        ],
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          // Shift Section Header with View All action
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-            decoration: BoxDecoration(
-              color: backgroundColor,
-              borderRadius: const BorderRadius.vertical(top: Radius.circular(13)),
-            ),
-            child: Row(
+            child: Wrap(
+              alignment: WrapAlignment.spaceBetween,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              runSpacing: 6,
+              spacing: 8,
               children: [
-                Container(
-                  padding: const EdgeInsets.all(5),
-                  decoration: BoxDecoration(
-                    color: Colors.white,
-                    borderRadius: BorderRadius.circular(8),
-                  ),
-                  child: Icon(icon, color: iconColor, size: 18),
-                ),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: Text(
-                    "$title — $count $serviceWord",
-                    style: const TextStyle(
-                      fontSize: 14.5,
-                      fontWeight: FontWeight.bold,
-                      color: Color(0xFF0F172A),
+                Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Container(
+                      padding: const EdgeInsets.all(5),
+                      decoration: BoxDecoration(
+                        color: Colors.white,
+                        borderRadius: BorderRadius.circular(8),
+                      ),
+                      child: Icon(icon, color: iconColor, size: 18),
                     ),
-                  ),
+                    const SizedBox(width: 8),
+                    Flexible(
+                      child: Text(
+                        "$title — $count $serviceWord",
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          fontSize: 13.5,
+                          fontWeight: FontWeight.bold,
+                          color: Color(0xFF0F172A),
+                        ),
+                      ),
+                    ),
+                  ],
                 ),
                 InkWell(
                   onTap: () => _openViewAllForShift(title, shiftKey, servicesList),
@@ -1682,12 +1836,16 @@ class _ResidentDashboardState extends State<ResidentDashboard> {
                     child: Row(
                       mainAxisSize: MainAxisSize.min,
                       children: [
-                        Text(
-                          "View All $shiftKey",
-                          style: TextStyle(
-                            fontSize: 12,
-                            fontWeight: FontWeight.bold,
-                            color: Colors.blue.shade800,
+                        Flexible(
+                          child: Text(
+                            "View All $shiftKey",
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.bold,
+                              color: Colors.blue.shade800,
+                            ),
                           ),
                         ),
                         const SizedBox(width: 2),
@@ -1700,31 +1858,32 @@ class _ResidentDashboardState extends State<ResidentDashboard> {
             ),
           ),
 
-          // Shift Services Cards
-          Padding(
-            padding: const EdgeInsets.all(12),
-            child: servicesList.isEmpty
-                ? Padding(
-                    padding: const EdgeInsets.symmetric(vertical: 8),
-                    child: Center(
-                      child: Text(
-                        "No $shiftKey deliveries scheduled for today",
-                        style: TextStyle(
-                          fontSize: 12.5,
-                          color: Colors.grey.shade600,
-                          fontStyle: FontStyle.italic,
-                        ),
-                      ),
-                    ),
-                  )
-                : Column(
-                    children: servicesList.map((item) {
-                      return _buildTodayServiceCard(item);
-                    }).toList(),
-                  ),
+        const SizedBox(height: 8),
+        if (servicesList.isEmpty)
+          Container(
+            padding: const EdgeInsets.symmetric(vertical: 14, horizontal: 12),
+            decoration: BoxDecoration(
+              color: Colors.white,
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(color: Colors.blue.shade100),
+            ),
+            child: Center(
+              child: Text(
+                "No $shiftKey deliveries scheduled for today",
+                style: TextStyle(
+                  fontSize: 12.5,
+                  color: Colors.blue.shade700,
+                ),
+              ),
+            ),
+          )
+        else
+          Column(
+            children: servicesList.map((item) {
+              return _buildTodayServiceCard(item);
+            }).toList(),
           ),
-        ],
-      ),
+      ],
     );
   }
 
@@ -1796,14 +1955,27 @@ class _ResidentDashboardState extends State<ResidentDashboard> {
     final todayMyRating = serviceData?['today_my_rating'] is Map
         ? Map<String, dynamic>.from(serviceData!['today_my_rating'] as Map)
         : null;
+    final hasManualTodayRating = todayMyRating != null &&
+        !(todayMyRating['comment'] ?? '')
+            .toString()
+            .startsWith('Auto-feedback:');
+    final canRateAsRecipient = serviceData?['today_can_rate'] != false;
     final canRateToday = !isExtra &&
+        canRateAsRecipient &&
+        !hasManualTodayRating &&
         todayAttId != null &&
-        (todayAttStatus == 'Awaiting Resident' ||
-            todayAttStatus == 'Confirmed' ||
-            todayAttStatus == 'Auto-confirmed');
+        (todayAttStatus == 'Confirmed' || todayAttStatus == 'Auto-confirmed');
     final themeColor = ServiceScheduleHelper.getServiceColor(serviceName);
     final iconData = ServiceScheduleHelper.getServiceIcon(serviceName);
     final displayName = subserviceName.isNotEmpty ? subserviceName : serviceName;
+    final rawExtraItems = item['extra_items'];
+    final extraItems = rawExtraItems is List
+        ? rawExtraItems
+            .whereType<Map>()
+            .map((e) => Map<String, dynamic>.from(e))
+            .toList()
+        : <Map<String, dynamic>>[];
+    final isGroupedRegularExtra = !isExtra && extraItems.isNotEmpty;
 
     // Delivery status
     final rawStatus = (item['delivery_status'] ?? item['status'] ?? 'Active').toString().trim();
@@ -1841,7 +2013,12 @@ class _ResidentDashboardState extends State<ResidentDashboard> {
       statusBorderColor = const Color(0xFFFDE68A);
     }
 
-    // Short address
+    final isFinalTodayDelivery = todayVisitStatus == 'completed' ||
+        statusLower == 'completed' ||
+        todayAttStatus == 'Confirmed' ||
+        todayAttStatus == 'Auto-confirmed' ||
+        todayAttStatus == 'Awaiting Resident' ||
+        todayAttStatus == 'Disputed';
     String shortAddress = (item['address'] ?? '').toString().trim();
     if (shortAddress.isEmpty) {
       final savedAddr = _formatSavedAddress(savedLocationData);
@@ -1869,60 +2046,69 @@ class _ResidentDashboardState extends State<ResidentDashboard> {
             ),
           ).then((_) => loadResidentServices());
         },
-        borderRadius: BorderRadius.circular(14),
+        borderRadius: BorderRadius.circular(12),
         child: Container(
           margin: const EdgeInsets.only(bottom: 10),
           padding: const EdgeInsets.all(12),
           decoration: BoxDecoration(
             color: Colors.white,
-            borderRadius: BorderRadius.circular(14),
+            borderRadius: BorderRadius.circular(12),
             border: Border.all(
-              color: isExtra ? Colors.orange.shade300 : const Color(0xFFE2E8F0),
+              color: isExtra ? Colors.orange.shade200 : Colors.blue.shade100,
               width: 1,
             ),
             boxShadow: [
               BoxShadow(
-                color: Colors.black.withValues(alpha: 0.03),
-                blurRadius: 6,
-                offset: const Offset(0, 2),
+                color: Colors.blue.withValues(alpha: 0.06),
+                blurRadius: 4,
+                offset: const Offset(0, 1),
               ),
             ],
           ),
-          child: Row(
+          child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Container(
-                width: 44,
-                height: 44,
-                decoration: BoxDecoration(
-                  color: themeColor.withValues(alpha: 0.12),
-                  borderRadius: BorderRadius.circular(12),
-                ),
-                child: Icon(iconData, color: themeColor, size: 22),
+              // Clean Horizontal Header Row (Icon + Service Name + Chevron)
+              Row(
+                crossAxisAlignment: CrossAxisAlignment.center,
+                children: [
+                  Container(
+                    width: 36,
+                    height: 36,
+                    decoration: BoxDecoration(
+                      color: themeColor.withValues(alpha: 0.1),
+                      borderRadius: BorderRadius.circular(10),
+                    ),
+                    child: Icon(iconData, color: themeColor, size: 18),
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Text(
+                      displayName,
+                      style: const TextStyle(
+                        fontSize: 15,
+                        fontWeight: FontWeight.bold,
+                        color: Color(0xFF0F172A),
+                      ),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+                  const SizedBox(width: 6),
+                  Icon(
+                    Icons.chevron_right_rounded,
+                    color: Colors.blue.shade400,
+                    size: 20,
+                  ),
+                ],
               ),
-              const SizedBox(width: 12),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    // Title and Badges Row
-                    Row(
-                      crossAxisAlignment: CrossAxisAlignment.center,
+              const SizedBox(height: 6),
+              Wrap(
+                      spacing: 6,
+                      runSpacing: 4,
+                      crossAxisAlignment: WrapCrossAlignment.center,
                       children: [
-                        Expanded(
-                          child: Text(
-                            displayName,
-                            style: const TextStyle(
-                              fontSize: 15,
-                              fontWeight: FontWeight.bold,
-                              color: Color(0xFF0F172A),
-                            ),
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                          ),
-                        ),
-                        if (isExtra) ...[
-                          const SizedBox(width: 6),
+                        if (isExtra)
                           Container(
                             padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
                             decoration: BoxDecoration(
@@ -1939,10 +2125,7 @@ class _ResidentDashboardState extends State<ResidentDashboard> {
                               ),
                             ),
                           ),
-                          const SizedBox(width: 4),
-                        ],
-                        if (isShared) ...[
-                          const SizedBox(width: 6),
+                        if (isShared)
                           Container(
                             padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
                             decoration: BoxDecoration(
@@ -1961,9 +2144,7 @@ class _ResidentDashboardState extends State<ResidentDashboard> {
                               ),
                             ),
                           ),
-                          const SizedBox(width: 4),
-                        ],
-                        if (isTodayDelayed) ...[
+                        if (isTodayDelayed)
                           Container(
                             padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
                             decoration: BoxDecoration(
@@ -1982,8 +2163,6 @@ class _ResidentDashboardState extends State<ResidentDashboard> {
                               ),
                             ),
                           ),
-                          const SizedBox(width: 4),
-                        ],
                         if (isTodayStopped)
                           Container(
                             padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
@@ -2020,115 +2199,126 @@ class _ResidentDashboardState extends State<ResidentDashboard> {
                           ),
                       ],
                     ),
-                    const SizedBox(height: 3),
-
-                    // Provider Name Row
+                    // Balanced 2-Column Information Grid (uses full card width)
+                    const SizedBox(height: 10),
+                    const Divider(height: 1, color: Color(0xFFF1F5F9)),
+                    const SizedBox(height: 10),
                     Row(
+                      crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        ProfileAvatar(
-                          imageUrl: item['provider_image']?.toString(),
-                          name: providerName,
-                          radius: 10,
-                        ),
-                        const SizedBox(width: 6),
                         Expanded(
-                          child: Text(
-                            'Provider: $providerName',
-                            style: TextStyle(
-                              fontSize: 13,
-                              color: Colors.grey.shade700,
-                              fontWeight: FontWeight.w500,
-                            ),
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              _cardInfoCell(
+                                icon: Icons.person_outline_rounded,
+                                label: 'Provider',
+                                value: providerName,
+                                leading: ProfileAvatar(
+                                  imageUrl: item['provider_image']?.toString(),
+                                  name: providerName,
+                                  radius: 11,
+                                ),
+                              ),
+                              if (quantity.isNotEmpty &&
+                                  !isGroupedRegularExtra) ...[
+                                const SizedBox(height: 6),
+                                _cardInfoCell(
+                                  icon: Icons.inventory_2_outlined,
+                                  label: 'Quantity',
+                                  value: quantity,
+                                ),
+                              ],
+                            ],
                           ),
                         ),
-                      ],
-                    ),
-                    const SizedBox(height: 6),
-
-                    // Timing & Quantity Wrap (allows multi-line wrap cleanly!)
-                    Wrap(
-                      spacing: 8,
-                      runSpacing: 4,
-                      crossAxisAlignment: WrapCrossAlignment.center,
-                      children: [
-                        if (timeWindow.isNotEmpty)
-                          Row(
-                            mainAxisSize: MainAxisSize.min,
+                        const SizedBox(width: 12),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
-                              Icon(
-                                Icons.access_time_rounded,
-                                size: 13,
-                                color: Colors.blueGrey.shade500,
-                              ),
-                              const SizedBox(width: 4),
-                              Flexible(
-                                child: Text(
-                                  timeWindow,
-                                  style: TextStyle(
-                                    fontSize: 12,
-                                    fontWeight: FontWeight.w600,
-                                    color: Colors.blueGrey.shade700,
-                                  ),
+                              if (timeWindow.isNotEmpty) ...[
+                                _cardInfoCell(
+                                  icon: Icons.access_time_rounded,
+                                  label: 'Delivery Time',
+                                  value: timeWindow,
                                 ),
+                                const SizedBox(height: 6),
+                              ],
+                              _cardInfoCell(
+                                icon: Icons.calendar_today_outlined,
+                                label: 'Schedule',
+                                value: isExtra ? 'Extra (One-Time)' : (isShared ? 'Shared' : 'Today'),
                               ),
                             ],
                           ),
-                        if (quantity.isNotEmpty)
-                          Container(
-                            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                            decoration: BoxDecoration(
-                              color: Colors.blue.shade50,
-                              borderRadius: BorderRadius.circular(6),
-                              border: Border.all(color: Colors.blue.shade100),
-                            ),
-                            child: Row(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                Icon(
-                                  Icons.scale_rounded,
-                                  size: 12,
-                                  color: Colors.blue.shade700,
-                                ),
-                                const SizedBox(width: 3),
-                                Text(
-                                  quantity,
-                                  style: TextStyle(
-                                    fontSize: 11,
-                                    fontWeight: FontWeight.bold,
-                                    color: Colors.blue.shade800,
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
+                        ),
                       ],
                     ),
 
-                    // Short address row
+                    // Address row (tap to expand/collapse full delivery address)
                     if (shortAddress.isNotEmpty) ...[
                       const SizedBox(height: 5),
-                      Row(
-                        children: [
-                          Icon(
-                            Icons.location_on_outlined,
-                            size: 13,
-                            color: Colors.blueGrey.shade400,
-                          ),
-                          const SizedBox(width: 4),
-                          Expanded(
-                            child: Text(
-                              shortAddress,
-                              style: TextStyle(
-                                fontSize: 11.5,
-                                color: Colors.grey.shade600,
+                      Builder(
+                        builder: (context) {
+                          final addressKey =
+                              '${item['request_id'] ?? ''}_${item['shift'] ?? ''}_${isExtra ? 'extra' : 'reg'}';
+                          final isAddressExpanded =
+                              _expandedAddressKeys.contains(addressKey);
+                          return InkWell(
+                            borderRadius: BorderRadius.circular(6),
+                            onTap: () {
+                              setState(() {
+                                if (isAddressExpanded) {
+                                  _expandedAddressKeys.remove(addressKey);
+                                } else {
+                                  _expandedAddressKeys.add(addressKey);
+                                }
+                              });
+                            },
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(vertical: 2),
+                              child: Row(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Padding(
+                                    padding: const EdgeInsets.only(top: 1),
+                                    child: Icon(
+                                      Icons.location_on_outlined,
+                                      size: 13,
+                                      color: Colors.blueGrey.shade400,
+                                    ),
+                                  ),
+                                  const SizedBox(width: 4),
+                                  Expanded(
+                                    child: Text(
+                                      shortAddress,
+                                      style: TextStyle(
+                                        fontSize: 11.5,
+                                        color: Colors.grey.shade600,
+                                      ),
+                                      maxLines: isAddressExpanded ? null : 1,
+                                      overflow: isAddressExpanded
+                                          ? TextOverflow.visible
+                                          : TextOverflow.ellipsis,
+                                    ),
+                                  ),
+                                  if (shortAddress.length > 20 ||
+                                      isAddressExpanded) ...[
+                                    const SizedBox(width: 2),
+                                    Icon(
+                                      isAddressExpanded
+                                          ? Icons.keyboard_arrow_up_rounded
+                                          : Icons.keyboard_arrow_down_rounded,
+                                      size: 16,
+                                      color: Colors.blueGrey.shade400,
+                                    ),
+                                  ],
+                                ],
                               ),
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
                             ),
-                          ),
-                        ],
+                          );
+                        },
                       ),
                     ],
                     if (isShared) ...[
@@ -2188,7 +2378,148 @@ class _ResidentDashboardState extends State<ResidentDashboard> {
                         ),
                       ),
                     ],
-                    if (!isExtra && !isShared && serviceData != null && serviceData['request_id'] != null) ...[
+                    if (isGroupedRegularExtra) ...[
+                      const SizedBox(height: 8),
+                      Container(
+                        width: double.infinity,
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 10,
+                          vertical: 7,
+                        ),
+                        decoration: BoxDecoration(
+                          color: Colors.orange.shade50,
+                          borderRadius: BorderRadius.circular(8),
+                          border: Border.all(color: Colors.orange.shade200),
+                        ),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            if (quantity.isNotEmpty)
+                              Wrap(
+                                spacing: 6,
+                                runSpacing: 2,
+                                crossAxisAlignment: WrapCrossAlignment.center,
+                                children: [
+                                  const Text(
+                                    'Regular:',
+                                    style: TextStyle(
+                                      fontSize: 12,
+                                      fontWeight: FontWeight.w600,
+                                      color: Color(0xFF334155),
+                                    ),
+                                  ),
+                                  Text(
+                                    quantity,
+                                    style: const TextStyle(
+                                      fontSize: 12,
+                                      fontWeight: FontWeight.bold,
+                                      color: Color(0xFF0F172A),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            for (final rawEx in extraItems) ...[
+                              if (quantity.isNotEmpty) const SizedBox(height: 4),
+                              Builder(
+                                builder: (context) {
+                                  final exQty = (rawEx['quantity'] ?? '')
+                                      .toString()
+                                      .trim();
+                                  final exStatus = (rawEx['delivery_status'] ??
+                                          rawEx['status'] ??
+                                          '')
+                                      .toString()
+                                      .trim();
+                                  final exLower = exStatus.toLowerCase();
+                                  Color exBg = const Color(0xFFFFEDD5);
+                                  Color exFg = Colors.deepOrange.shade800;
+                                  Color exBorder = Colors.orange.shade200;
+                                  if (exLower == 'completed' ||
+                                      exLower == 'active' ||
+                                      exLower == 'accepted') {
+                                    exBg = const Color(0xFFDCFCE7);
+                                    exFg = const Color(0xFF15803D);
+                                    exBorder = const Color(0xFF86EFAC);
+                                  } else if (exLower == 'arrived') {
+                                    exBg = const Color(0xFFEDE9FE);
+                                    exFg = const Color(0xFF6D28D9);
+                                    exBorder = const Color(0xFFC4B5FD);
+                                  } else if (exLower == 'pending') {
+                                    exBg = const Color(0xFFFEF3C7);
+                                    exFg = const Color(0xFFB45309);
+                                    exBorder = const Color(0xFFFDE68A);
+                                  } else if (exLower == 'rejected' ||
+                                      exLower == 'cancelled' ||
+                                      exLower == 'unable' ||
+                                      exLower == 'stopped') {
+                                    exBg = const Color(0xFFFEE2E2);
+                                    exFg = const Color(0xFFB91C1C);
+                                    exBorder = const Color(0xFFFCA5A5);
+                                  }
+                                  final exQtyLabel = (exQty.isEmpty ||
+                                          exQty.toLowerCase() == 'extra service')
+                                      ? 'Extra'
+                                      : exQty;
+                                  return Wrap(
+                                    spacing: 6,
+                                    runSpacing: 4,
+                                    crossAxisAlignment:
+                                        WrapCrossAlignment.center,
+                                    children: [
+                                      Text(
+                                        exQtyLabel == 'Extra'
+                                            ? 'Extra'
+                                            : 'Extra:',
+                                        style: TextStyle(
+                                          fontSize: 12,
+                                          fontWeight: FontWeight.w600,
+                                          color: Colors.deepOrange.shade800,
+                                        ),
+                                      ),
+                                      if (exQtyLabel != 'Extra')
+                                        Text(
+                                          exQtyLabel,
+                                          style: TextStyle(
+                                            fontSize: 12,
+                                            fontWeight: FontWeight.bold,
+                                            color: Colors.deepOrange.shade900,
+                                          ),
+                                        ),
+                                      if (exStatus.isNotEmpty)
+                                        Container(
+                                          padding: const EdgeInsets.symmetric(
+                                            horizontal: 6,
+                                            vertical: 1.5,
+                                          ),
+                                          decoration: BoxDecoration(
+                                            color: exBg,
+                                            borderRadius:
+                                                BorderRadius.circular(6),
+                                            border: Border.all(color: exBorder),
+                                          ),
+                                          child: Text(
+                                            exStatus,
+                                            style: TextStyle(
+                                              fontSize: 10,
+                                              fontWeight: FontWeight.bold,
+                                              color: exFg,
+                                            ),
+                                          ),
+                                        ),
+                                    ],
+                                  );
+                                },
+                              ),
+                            ],
+                          ],
+                        ),
+                      ),
+                    ],
+                    if (!isExtra &&
+                        !isShared &&
+                        !isFinalTodayDelivery &&
+                        serviceData != null &&
+                        serviceData['request_id'] != null) ...[
                       const SizedBox(height: 8),
                       if (isTodayStopped && stopReason.isNotEmpty) ...[
                         Text(
@@ -2252,18 +2583,6 @@ class _ResidentDashboardState extends State<ResidentDashboard> {
                       ),
                     ],
                   ],
-                ),
-              ),
-              const SizedBox(width: 6),
-              Padding(
-                padding: const EdgeInsets.only(top: 10),
-                child: Icon(
-                  Icons.chevron_right_rounded,
-                  color: Colors.grey.shade400,
-                  size: 20,
-                ),
-              ),
-            ],
           ),
         ),
       ),

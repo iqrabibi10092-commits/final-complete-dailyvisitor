@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'package:sqlite3/sqlite3.dart';
 
 import '../api_router.dart';
+import '../features/alternative_products_feature.dart';
 import '../features/attendance_tracking_feature.dart';
 import '../helpers/app_helpers.dart';
 import '../helpers/date_and_sharing_helpers.dart';
@@ -272,7 +273,20 @@ class NotificationsHandler {
       final ph = List.filled(senderIds.length, '?').join(',');
       final srRes = db.select(
         '''
-        SELECT ratee_user_id, COUNT(*) AS total_ratings, ROUND(AVG(CAST(stars AS REAL)), 1) AS average_rating
+        SELECT
+          ratee_user_id,
+          COUNT(*) AS total_ratings,
+          ROUND(AVG(CAST(stars AS REAL)), 1) AS average_rating,
+          (
+            SELECT dr2.comment
+            FROM DeliveryRatings dr2
+            WHERE dr2.ratee_user_id = DeliveryRatings.ratee_user_id
+              AND dr2.is_public = 1
+              AND dr2.comment IS NOT NULL
+              AND LENGTH(TRIM(dr2.comment)) > 0
+            ORDER BY dr2.updated_at DESC, dr2.rating_id DESC
+            LIMIT 1
+          ) AS latest_public_comment
         FROM DeliveryRatings
         WHERE ratee_user_id IN ($ph)
         GROUP BY ratee_user_id;
@@ -285,6 +299,8 @@ class NotificationsHandler {
               ? (rr['average_rating'] as num).toDouble()
               : 0.0,
           'total_ratings': ((rr['total_ratings'] as num?) ?? 0).toInt(),
+          'latest_public_comment':
+              (rr['latest_public_comment'] ?? '').toString().trim(),
         };
       }
     }
@@ -296,6 +312,9 @@ class NotificationsHandler {
       var selectedDates = <dynamic>[];
       var extraDetails = '';
       var scheduledDays = <String>[];
+      var dayQuantities = <Map<String, dynamic>>[];
+      var hasVaryingDayQuantities = false;
+      double? totalWeeklyQuantity;
       var quantity = '';
       var shift = '';
       var availStart = (row['request_from_time'] ?? '').toString().trim();
@@ -335,9 +354,47 @@ class NotificationsHandler {
                           : ''))
                   .where((s) => s.isNotEmpty)
                   .toList();
+              final distinctQtys = <String>{};
+              double runningTotal = 0;
+              var allNumeric = true;
+              for (final d in daysList) {
+                if (d is Map) {
+                  final dName =
+                      (d['day_title'] ?? d['day'] ?? d['name'] ?? '')
+                          .toString()
+                          .trim();
+                  final rawQ = d['quantity'];
+                  if (dName.isNotEmpty &&
+                      rawQ != null &&
+                      rawQ.toString().trim().isNotEmpty) {
+                    final qStr = rawQ.toString().trim();
+                    dayQuantities.add({'day': dName, 'quantity': qStr});
+                    distinctQtys.add(qStr);
+                    final numVal = double.tryParse(
+                      RegExp(r'^\d+(?:\.\d+)?').stringMatch(qStr) ?? '',
+                    );
+                    if (numVal != null) {
+                      runningTotal += numVal;
+                    } else {
+                      allNumeric = false;
+                    }
+                  }
+                }
+              }
+              if (dayQuantities.isNotEmpty && allNumeric) {
+                totalWeeklyQuantity = runningTotal;
+              }
+              if (distinctQtys.length > 1) {
+                hasVaryingDayQuantities = true;
+                quantity = dayQuantities
+                    .map((dq) => '${dq['day']}: ${dq['quantity']}')
+                    .join(', ');
+              } else if (dayQuantities.isNotEmpty) {
+                quantity = dayQuantities.first['quantity'].toString();
+              }
               final firstDay = daysList.first;
               if (firstDay is Map) {
-                if (firstDay['quantity'] != null) {
+                if (quantity.isEmpty && firstDay['quantity'] != null) {
                   quantity = firstDay['quantity'].toString();
                 }
                 if (firstDay['shifts'] is List &&
@@ -507,57 +564,57 @@ class NotificationsHandler {
       String? sharingOriginalResidentName;
       String? sharingReceivingResidentName;
       String? sharingResidentName;
-      String? sharingNotes = parsedNotes.isNotEmpty ? parsedNotes : null;
-      String? sharingQty;
-      Map<String, dynamic>? sharingCoordsOverride;
-      var hideRegularDaysForSharing = false;
+        String? sharingNotes = parsedNotes.isNotEmpty ? parsedNotes : null;
+        String? sharingQty;
+        Map<String, dynamic>? sharingCoordsOverride;
+        var hideRegularDaysForSharing = false;
 
-      if (isSharingNotification) {
-        hideRegularDaysForSharing = true;
-        final sharedArrs = parsedSelectedDaysMap['shared_arrangements'] is Map
-            ? Map<String, dynamic>.from(
-                parsedSelectedDaysMap['shared_arrangements'] as Map,
-              )
-            : <String, dynamic>{};
-        final arrKey = (rnaArrId ?? row['related_notification_id'])?.toString();
-        final arrEntry = (arrKey != null && sharedArrs[arrKey] is Map)
-            ? Map<String, dynamic>.from(sharedArrs[arrKey] as Map)
-            : <String, dynamic>{};
+        if (isSharingNotification) {
+          hideRegularDaysForSharing = true;
+          final sharedArrs = parsedSelectedDaysMap['shared_arrangements'] is Map
+              ? Map<String, dynamic>.from(
+                  parsedSelectedDaysMap['shared_arrangements'] as Map,
+                )
+              : <String, dynamic>{};
+          final arrKey = (rnaArrId ?? row['related_notification_id'])?.toString();
+          final arrEntry = (arrKey != null && sharedArrs[arrKey] is Map)
+              ? Map<String, dynamic>.from(sharedArrs[arrKey] as Map)
+              : <String, dynamic>{};
 
-        final reqRole = (arrEntry['requester_role'] ??
-                row['rna_requester_role'] ??
-                '')
-            .toString()
-            .trim()
-            .toUpperCase();
-        final recRole = (arrEntry['recipient_role'] ??
-                row['rna_recipient_role'] ??
-                '')
-            .toString()
-            .trim()
-            .toUpperCase();
+          final reqRole = (arrEntry['requester_role'] ??
+                  row['rna_requester_role'] ??
+                  '')
+              .toString()
+              .trim()
+              .toUpperCase();
+          final recRole = (arrEntry['recipient_role'] ??
+                  row['rna_recipient_role'] ??
+                  '')
+              .toString()
+              .trim()
+              .toUpperCase();
 
-        final bool isProviderSharing;
-        if (isProviderSharedDeliveryConfirmed) {
-          isProviderSharing = false;
-        } else if (reqRole == 'PROVIDER' || recRole == 'PROVIDER') {
-          isProviderSharing = true;
-        } else if (rawNotifType == 'AlternativeAccepted' ||
-            rawNotifType == 'AlternativeRejected') {
-          isProviderSharing = true;
-        } else if (reqRole == 'RESIDENT' && recRole == 'RESIDENT') {
-          isProviderSharing = false;
-        } else {
-          isProviderSharing = userRole == 'PROVIDER';
-        }
+          final bool isProviderSharing;
+          if (isProviderSharedDeliveryConfirmed) {
+            isProviderSharing = false;
+          } else if (reqRole == 'PROVIDER' || recRole == 'PROVIDER') {
+            isProviderSharing = true;
+          } else if (rawNotifType == 'AlternativeAccepted' ||
+              rawNotifType == 'AlternativeRejected') {
+            isProviderSharing = true;
+          } else if (reqRole == 'RESIDENT' && recRole == 'RESIDENT') {
+            isProviderSharing = false;
+          } else {
+            isProviderSharing = userRole == 'PROVIDER';
+          }
 
-        sharingKind = isProviderSharedDeliveryConfirmed
-            ? 'resident_sharing_confirmed'
-            : (isProviderSharing ? 'provider_sharing' : 'resident_sharing');
-        if (isProviderSharedDeliveryConfirmed) {
-          sharingAction = 'confirmed';
-        } else if (rawNotifType == 'AlternativeProposed') {
-          sharingAction = 'request';
+          sharingKind = isProviderSharedDeliveryConfirmed
+              ? 'resident_sharing_confirmed'
+              : (isProviderSharing ? 'provider_sharing' : 'resident_sharing');
+          if (isProviderSharedDeliveryConfirmed) {
+            sharingAction = 'confirmed';
+          } else if (rawNotifType == 'AlternativeProposed') {
+            sharingAction = 'request';
         } else if (rawNotifType == 'AlternativeAccepted' ||
             rawNotifType == 'RequestAccepted') {
           sharingAction = 'accepted';
@@ -787,6 +844,28 @@ class NotificationsHandler {
                 : null),
         'sender_average_rating': ratingInfo?['average_rating'] ?? 0.0,
         'sender_total_ratings': ratingInfo?['total_ratings'] ?? 0,
+        'sender_latest_public_comment':
+            ratingInfo?['latest_public_comment'] ?? '',
+        'alternative_product': (() {
+          final nt = (row['notification_type'] ?? '').toString();
+          final relId = (row['related_notification_id'] as num?)?.toInt();
+          if ((nt == 'AlternativeProposed' ||
+                  nt == 'AlternativeAccepted' ||
+                  nt == 'AlternativeRejected') &&
+              relId != null &&
+              relId > 0) {
+            final sRows = db.select(
+              'SELECT * FROM AlternativeProductSuggestions WHERE suggestion_id = ? LIMIT 1;',
+              [relId],
+            );
+            if (sRows.isNotEmpty) {
+              return AlternativeProductsHandler.formatRow(
+                Map<String, dynamic>.from(sRows.first),
+              );
+            }
+          }
+          return null;
+        })(),
         'provider_image': row['provider_user_image'],
         'resident_image': row['resident_user_image'],
         'proposed_provider_id': row['sender_user_id'],
@@ -797,6 +876,12 @@ class NotificationsHandler {
         'quantity': (sharingQty != null && sharingQty.isNotEmpty)
             ? sharingQty
             : (parsedQty.isNotEmpty ? parsedQty : null),
+        if (!hideRegularDaysForSharing && dayQuantities.isNotEmpty)
+          'day_quantities': dayQuantities,
+        if (!hideRegularDaysForSharing && hasVaryingDayQuantities)
+          'has_varying_day_quantities': true,
+        if (!hideRegularDaysForSharing && totalWeeklyQuantity != null)
+          'total_weekly_quantity': totalWeeklyQuantity,
         'delivery_days': hideRegularDaysForSharing
             ? null
             : (parsedDaysStr.isNotEmpty ? parsedDaysStr : null),

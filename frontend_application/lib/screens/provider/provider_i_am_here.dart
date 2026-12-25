@@ -33,6 +33,7 @@ class ProviderIAmHereScreen extends StatefulWidget {
   final int? targetResidentId;
   final int? targetRequestId;
   final String? targetServiceName;
+  final String? targetDate;
   final bool autoStartSimulation;
 
   const ProviderIAmHereScreen({
@@ -43,6 +44,7 @@ class ProviderIAmHereScreen extends StatefulWidget {
     this.targetResidentId,
     this.targetRequestId,
     this.targetServiceName,
+    this.targetDate,
     this.autoStartSimulation = false,
   });
 
@@ -64,6 +66,7 @@ class ProviderIAmHereScreenState extends State<ProviderIAmHereScreen> {
   int? _activeVisitSubServiceId;
   int? _activeVisitProviderId;
   String? _activeVisitServiceName;
+  String? _missingDestinationNotice;
   bool isLoadingData = true;
   String? loadError;
   ProviderCustomerModel? selectedCustomer;
@@ -187,6 +190,9 @@ class ProviderIAmHereScreenState extends State<ProviderIAmHereScreen> {
       try {
         final visitsRes = await getter(
           '/api/visits/provider/$userId',
+          queryParameters: widget.targetDate != null
+              ? {'date': widget.targetDate!}
+              : null,
           headers: {'x-user-id': '$userId'},
         );
         if (visitsRes is Map && visitsRes['visits'] is List) {
@@ -214,6 +220,22 @@ class ProviderIAmHereScreenState extends State<ProviderIAmHereScreen> {
                   .firstOrNull
               : null;
           matchedVisit ??= activeList.firstOrNull;
+
+          // Also resolve shared delivery recipient even when viewing a Pending/Scheduled visit on targetDate
+          matchedSharedVisit = visitsList.where((v) {
+            if (v['is_shared_delivery'] != true) return false;
+            if (widget.targetRequestId != null &&
+                int.tryParse((v['request_id'] ?? '').toString()) ==
+                    widget.targetRequestId) {
+              return true;
+            }
+            if (widget.targetResidentId != null &&
+                int.tryParse((v['deliver_to_user_id'] ?? '').toString()) ==
+                    widget.targetResidentId) {
+              return true;
+            }
+            return false;
+          }).firstOrNull;
           if (matchedVisit != null) {
             final isSharedDeliv = matchedVisit['is_shared_delivery'] == true;
             if (isSharedDeliv) matchedSharedVisit = matchedVisit;
@@ -258,21 +280,30 @@ class ProviderIAmHereScreenState extends State<ProviderIAmHereScreen> {
         // Fallback or ignore if customers request fails
       }
 
-      // 2b. If active visit is a shared delivery to R2 (who may not be a direct subscriber),
-      // include R2 on the map using R2's coordinates from the confirmed shared visit.
-      if (matchedSharedVisit != null && visitResidentId != null) {
-        final alreadyInList = customersList.any((c) => c.residentId == visitResidentId);
-        final r2Lat = double.tryParse((matchedSharedVisit['resident_lat'] ?? '').toString());
-        final r2Lon = double.tryParse((matchedSharedVisit['resident_lon'] ?? '').toString());
-        if (!alreadyInList && r2Lat != null && r2Lon != null) {
-          final r2Name = (matchedSharedVisit['deliver_to_name'] ?? 'Shared Recipient').toString();
+      // 2b. If a shared delivery to R2 is present (who may not be a direct subscriber),
+      // include R2 on the map using R2's own saved coordinates; show a clear notice if missing.
+      String? missingDestNotice;
+      if (matchedSharedVisit != null) {
+        final r2Id = visitResidentId ??
+            int.tryParse((matchedSharedVisit['deliver_to_user_id'] ?? '').toString());
+        final r2Name =
+            (matchedSharedVisit['deliver_to_name'] ?? 'Shared Recipient').toString();
+        final r2Lat =
+            double.tryParse((matchedSharedVisit['resident_lat'] ?? '').toString());
+        final r2Lon =
+            double.tryParse((matchedSharedVisit['resident_lon'] ?? '').toString());
+        if (r2Lat == null || r2Lon == null) {
+          missingDestNotice =
+              'Delivery location coordinates for $r2Name are unavailable. Cannot show destination on map.';
+        } else if (r2Id != null &&
+            !customersList.any((c) => c.residentId == r2Id)) {
           final r2Addr = (matchedSharedVisit['destination_address'] ??
                   matchedSharedVisit['resident_address'] ??
                   'Shared delivery location')
               .toString();
           customersList.add(
             ProviderCustomerModel.fromJson({
-              'resident_id': visitResidentId,
+              'resident_id': r2Id,
               'resident_name': r2Name,
               'resident_address': r2Addr,
               'resident_lat': r2Lat,
@@ -314,6 +345,7 @@ class ProviderIAmHereScreenState extends State<ProviderIAmHereScreen> {
         _activeVisitProviderId = visitProviderId;
         _activeVisitServiceName = visitServiceName ??
             (widget.autoStartSimulation ? widget.targetServiceName : null);
+        _missingDestinationNotice = missingDestNotice;
         selectedLocation = widget.initialLocation ?? savedLoc;
         activeCustomers = customersList;
         if (widget.targetResidentId != null) {
@@ -997,6 +1029,42 @@ class ProviderIAmHereScreenState extends State<ProviderIAmHereScreen> {
                   ],
                 ),
 
+                if (_missingDestinationNotice != null && !isLoadingData) ...[
+                  const SizedBox(height: 6),
+                  Align(
+                    alignment: Alignment.centerLeft,
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 10, vertical: 5),
+                      decoration: BoxDecoration(
+                        color: Colors.red.shade50,
+                        borderRadius: BorderRadius.circular(16),
+                        border: Border.all(color: Colors.red.shade200),
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(
+                            Icons.location_off_outlined,
+                            size: 15,
+                            color: Colors.red.shade700,
+                          ),
+                          const SizedBox(width: 6),
+                          Flexible(
+                            child: Text(
+                              _missingDestinationNotice!,
+                              style: TextStyle(
+                                fontSize: 11.5,
+                                fontWeight: FontWeight.w600,
+                                color: Colors.red.shade800,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ],
                 // Service-Area Radius Label or Missing Base Location Notice
                 if (hasCheckedSavedBaseLocation &&
                     !isLoadingData &&

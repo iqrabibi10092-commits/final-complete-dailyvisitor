@@ -6,6 +6,7 @@ import '../../services/api_service.dart';
 import 'package:frontend_application/services/global.dart';
 
 import 'add_new_service.dart';
+import 'provider_price_revisions_screen.dart';
 
 class ProviderServices extends StatefulWidget {
   final String serviceType;
@@ -277,131 +278,138 @@ class _MyServicesState extends State<ProviderServices> {
   }
 
   // ============================================================
-  // DEACTIVATE SERVICE
+  // END SERVICE FOR ONE RESIDENT / STOP SERVICE FOR ALL
   // ============================================================
+
+  Future<void> confirmEndForOneResident(
+    ProviderServiceSettingsModel service,
+  ) async {
+    final pid = service.providerId;
+    if (pid == null) return;
+    List<Map<String, dynamic>> residents = [];
+    try {
+      final res = widget.apiGet != null
+          ? await widget.apiGet!('/api/provider/service/$pid/active-residents')
+          : await ApiService.get(
+              '/api/provider/service/$pid/active-residents',
+              headers: {
+                if (currentUser?.userId != null)
+                  'x-user-id': '${currentUser!.userId}',
+              },
+            );
+      if (res is Map && res['residents'] is List) {
+        residents = (res['residents'] as List)
+            .whereType<Map>()
+            .map((e) => Map<String, dynamic>.from(e))
+            .toList();
+      }
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Could not load active residents: $e')),
+      );
+      return;
+    }
+
+    if (!mounted) return;
+    if (residents.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('No active regular residents for this service.'),
+        ),
+      );
+      return;
+    }
+
+    final resultMsg = await showDialog<String>(
+      context: context,
+      barrierDismissible: false,
+      builder: (_) => _EndOneResidentDialog(
+        serviceName: service.subserviceName,
+        providerId: pid,
+        residents: residents,
+        apiPost: widget.apiPatch != null
+            ? (endpoint, body) => widget.apiPatch!(endpoint, body: body)
+            : (endpoint, body) => ApiService.post(
+                  endpoint,
+                  body: body,
+                  headers: {
+                    if (currentUser?.userId != null)
+                      'x-user-id': '${currentUser!.userId}',
+                  },
+                ),
+      ),
+    );
+    if (!mounted || resultMsg == null || resultMsg.isEmpty) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text(resultMsg)),
+    );
+    await loadServices();
+  }
 
   Future<void> confirmDeactivateService(
     ProviderServiceSettingsModel service,
   ) async {
-    final bool? confirmed = await showDialog<bool>(
-      context: context,
-      builder: (context) {
-        return AlertDialog(
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(16),
-          ),
-          title: Row(
-            children: const [
-              Icon(Icons.pause_circle_outline, color: Colors.orange, size: 28),
-              SizedBox(width: 10),
-              Text("Deactivate Service"),
-            ],
-          ),
-          content: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(
-                "Are you sure you want to deactivate \"${service.subserviceName}\"?",
-                style: const TextStyle(
-                  fontWeight: FontWeight.bold,
-                  fontSize: 16,
-                ),
-              ),
-              const SizedBox(height: 10),
-              Text(
-                "This offering will be hidden from new resident discovery. You can reactivate it anytime from the Inactive Services section.",
-                style: TextStyle(color: Colors.grey.shade700, fontSize: 14),
-              ),
-              if (service.activeCommitments > 0) ...[
-                const SizedBox(height: 12),
-                Container(
-                  padding: const EdgeInsets.all(10),
-                  decoration: BoxDecoration(
-                    color: Colors.amber.shade50,
-                    border: Border.all(color: Colors.amber.shade300),
-                    borderRadius: BorderRadius.circular(10),
-                  ),
-                  child: Row(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Icon(
-                        Icons.info_outline,
-                        color: Colors.amber.shade900,
-                        size: 20,
-                      ),
-                      const SizedBox(width: 8),
-                      Expanded(
-                        child: Text(
-                          "You have ${service.activeCommitments} active or pending commitments. Existing bookings and scheduled visits will not be cancelled.",
-                          style: TextStyle(
-                            color: Colors.amber.shade900,
-                            fontSize: 13,
-                            fontWeight: FontWeight.w500,
-                          ),
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              ],
-            ],
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(context, false),
-              child: const Text("Cancel"),
-            ),
-            ElevatedButton(
-              style: ElevatedButton.styleFrom(
-                backgroundColor: Colors.orange.shade700,
-                foregroundColor: Colors.white,
-                shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(8),
-                ),
-              ),
-              onPressed: () => Navigator.pop(context, true),
-              child: const Text("Deactivate"),
-            ),
-          ],
-        );
-      },
-    );
-
-    if (confirmed != true) return;
-
+    final pid = service.providerId;
+    if (pid == null) return;
+    int activeRegularCount = service.activeCommitments;
+    int acceptedExtraCount = 0;
     try {
-      setState(() => isLoading = true);
-      final result = widget.apiPatch != null
-          ? await widget.apiPatch!(
-              "/api/provider/service/${service.providerId}/deactivate",
-              body: {"user_id": currentUser?.userId},
-            )
-          : await ApiService.patch(
-              "/api/provider/service/${service.providerId}/deactivate",
-              body: {"user_id": currentUser?.userId},
+      final res = widget.apiGet != null
+          ? await widget.apiGet!('/api/provider/service/$pid/active-residents')
+          : await ApiService.get(
+              '/api/provider/service/$pid/active-residents',
+              headers: {
+                if (currentUser?.userId != null)
+                  'x-user-id': '${currentUser!.userId}',
+              },
             );
+      if (res is Map) {
+        activeRegularCount =
+            (res['active_regular_count'] as num?)?.toInt() ?? activeRegularCount;
+        acceptedExtraCount =
+            (res['accepted_extra_count'] as num?)?.toInt() ?? 0;
+      }
+    } catch (_) {}
 
-      if (!mounted) return;
-      final msg = result is Map && result["message"] != null
-          ? result["message"].toString()
-          : "Service deactivated successfully.";
-
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(msg), backgroundColor: Colors.orange.shade800),
-      );
-
-      await loadServices();
-    } catch (e) {
-      if (!mounted) return;
-      setState(() => isLoading = false);
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text("Could not deactivate service: $e"),
-          backgroundColor: Colors.red,
-        ),
-      );
-    }
+    if (!mounted) return;
+    final resultMsg = await showDialog<String>(
+      context: context,
+      barrierDismissible: false,
+      builder: (_) => _StopServiceForAllDialog(
+        serviceName: service.subserviceName,
+        providerId: pid,
+        activeRegularCount: activeRegularCount,
+        acceptedExtraCount: acceptedExtraCount,
+        onConfirm: (reason) async {
+          final body = {
+            'user_id': currentUser?.userId,
+            'reason': reason,
+          };
+          final result = widget.apiPatch != null
+              ? await widget.apiPatch!(
+                  '/api/provider/service/$pid/deactivate',
+                  body: body,
+                )
+              : await ApiService.patch(
+                  '/api/provider/service/$pid/deactivate',
+                  body: body,
+                  headers: {
+                    if (currentUser?.userId != null)
+                      'x-user-id': '${currentUser!.userId}',
+                  },
+                );
+          return (result is Map && result['message'] != null)
+              ? result['message'].toString()
+              : 'Service stopped successfully.';
+        },
+      ),
+    );
+    if (!mounted || resultMsg == null || resultMsg.isEmpty) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text(resultMsg), backgroundColor: Colors.orange.shade800),
+    );
+    await loadServices();
   }
 
   // ============================================================
@@ -516,6 +524,20 @@ class _MyServicesState extends State<ProviderServices> {
         title: const Text("My Services"),
         backgroundColor: Colors.blue.shade700,
         foregroundColor: Colors.white,
+        actions: [
+          IconButton(
+            tooltip: 'Price Revisions',
+            icon: const Icon(Icons.local_offer_outlined, size: 22),
+            onPressed: () {
+              Navigator.push(
+                context,
+                MaterialPageRoute(
+                  builder: (_) => const ProviderPriceRevisionsScreen(),
+                ),
+              ).then((_) => loadServices());
+            },
+          ),
+        ],
       ),
 
       body: isLoading
@@ -934,42 +956,63 @@ class _MyServicesState extends State<ProviderServices> {
 
             const SizedBox(height: 14),
 
-            // Actions: Edit and Deactivate
-            Row(
+            // Actions: Edit, End for One Resident, and Stop for All
+            Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                Expanded(
-                  child: OutlinedButton.icon(
-                    onPressed: () => openEditService(service),
-                    icon: const Icon(Icons.edit, size: 18),
-                    label: const Text("Edit"),
-                    style: OutlinedButton.styleFrom(
-                      foregroundColor: Colors.blue.shade700,
-                      side: BorderSide(color: Colors.blue.shade300),
-                      shape: RoundedRectangleBorder(
-                        borderRadius: BorderRadius.circular(8),
+                Row(
+                  children: [
+                    Expanded(
+                      child: OutlinedButton.icon(
+                        onPressed: () => openEditService(service),
+                        icon: const Icon(Icons.edit, size: 18),
+                        label: const Text("Edit"),
+                        style: OutlinedButton.styleFrom(
+                          foregroundColor: Colors.blue.shade700,
+                          side: BorderSide(color: Colors.blue.shade300),
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(8),
+                          ),
+                        ),
                       ),
                     ),
-                  ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: OutlinedButton.icon(
+                        onPressed: () => confirmEndForOneResident(service),
+                        icon: const Icon(Icons.person_off_outlined, size: 16),
+                        label: const Text(
+                          "End Resident",
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                        style: OutlinedButton.styleFrom(
+                          foregroundColor: Colors.deepOrange.shade700,
+                          side: BorderSide(color: Colors.deepOrange.shade300),
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(8),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
                 ),
-                const SizedBox(width: 10.5),
-                Expanded(
-                  child: OutlinedButton.icon(
-                    onPressed: () => confirmDeactivateService(service),
-                    icon: Icon(
-                      Icons.pause_circle_outline,
-                      size: 12,
-                      color: const Color.fromARGB(255, 239, 0, 0),
-                    ),
-                    label: Text(
-                      "Unsubscribe service",
-                      // "Deactivate"
-                      style: TextStyle(color: Colors.orange.shade800),
-                    ),
-                    style: OutlinedButton.styleFrom(
-                      side: BorderSide(color: Colors.orange.shade300),
-                      shape: RoundedRectangleBorder(
-                        borderRadius: BorderRadius.circular(8),
-                      ),
+                const SizedBox(height: 8),
+                OutlinedButton.icon(
+                  onPressed: () => confirmDeactivateService(service),
+                  icon: Icon(
+                    Icons.pause_circle_outline,
+                    size: 16,
+                    color: Colors.red.shade700,
+                  ),
+                  label: Text(
+                    "Stop Service for All",
+                    style: TextStyle(color: Colors.orange.shade900),
+                  ),
+                  style: OutlinedButton.styleFrom(
+                    side: BorderSide(color: Colors.orange.shade300),
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(8),
                     ),
                   ),
                 ),
@@ -1176,6 +1219,267 @@ class _MyServicesState extends State<ProviderServices> {
             ),
           );
         }),
+      ],
+    );
+  }
+}
+
+class _EndOneResidentDialog extends StatefulWidget {
+  final String serviceName;
+  final int providerId;
+  final List<Map<String, dynamic>> residents;
+  final Future<dynamic> Function(String endpoint, Map<String, dynamic> body)
+      apiPost;
+
+  const _EndOneResidentDialog({
+    required this.serviceName,
+    required this.providerId,
+    required this.residents,
+    required this.apiPost,
+  });
+
+  @override
+  State<_EndOneResidentDialog> createState() => _EndOneResidentDialogState();
+}
+
+class _EndOneResidentDialogState extends State<_EndOneResidentDialog> {
+  final TextEditingController _reasonCtrl = TextEditingController();
+  int? _selectedRequestId;
+  bool _submitting = false;
+  String? _errorText;
+
+  @override
+  void initState() {
+    super.initState();
+    if (widget.residents.isNotEmpty) {
+      _selectedRequestId =
+          int.tryParse(widget.residents.first['request_id'].toString());
+    }
+  }
+
+  @override
+  void dispose() {
+    _reasonCtrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _confirm() async {
+    if (_submitting) return;
+    final reason = _reasonCtrl.text.trim();
+    if (_selectedRequestId == null) {
+      setState(() => _errorText = 'Please select a resident.');
+      return;
+    }
+    if (reason.isEmpty) {
+      setState(() => _errorText = 'Please enter a reason.');
+      return;
+    }
+    setState(() {
+      _submitting = true;
+      _errorText = null;
+    });
+    try {
+      final res = await widget.apiPost(
+        '/api/provider/service/${widget.providerId}/end-resident',
+        {'request_id': _selectedRequestId, 'reason': reason},
+      );
+      if (!mounted) return;
+      final msg = res is Map && res['message'] != null
+          ? res['message'].toString()
+          : 'Service ended for selected resident.';
+      Navigator.of(context).pop(msg);
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _submitting = false;
+        _errorText = e.toString().replaceFirst('Exception: ', '');
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('End Service for One Resident'),
+      content: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              'Service: ${widget.serviceName}',
+              style: const TextStyle(fontWeight: FontWeight.w600),
+            ),
+            const SizedBox(height: 10),
+            DropdownButtonFormField<int>(
+              initialValue: _selectedRequestId,
+              isExpanded: true,
+              decoration: const InputDecoration(
+                labelText: 'Select resident',
+                border: OutlineInputBorder(),
+              ),
+              items: widget.residents.map((r) {
+                final reqId = int.parse(r['request_id'].toString());
+                final name = (r['resident_name'] ?? 'Resident').toString();
+                final shift = (r['shift'] ?? '').toString().trim();
+                return DropdownMenuItem<int>(
+                  value: reqId,
+                  child: Text(
+                    shift.isNotEmpty ? '$name ($shift)' : name,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                );
+              }).toList(),
+              onChanged: _submitting
+                  ? null
+                  : (v) => setState(() => _selectedRequestId = v),
+            ),
+            const SizedBox(height: 10),
+            TextField(
+              controller: _reasonCtrl,
+              enabled: !_submitting,
+              maxLines: 3,
+              decoration: const InputDecoration(
+                labelText: 'Reason',
+                border: OutlineInputBorder(),
+              ),
+            ),
+            if (_errorText != null) ...[
+              const SizedBox(height: 8),
+              Text(
+                _errorText!,
+                style: TextStyle(color: Colors.red.shade700, fontSize: 12.5),
+              ),
+            ],
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: _submitting ? null : () => Navigator.of(context).pop(),
+          child: const Text('Cancel'),
+        ),
+        ElevatedButton(
+          onPressed: _submitting ? null : _confirm,
+          style: ElevatedButton.styleFrom(
+            backgroundColor: Colors.deepOrange.shade700,
+            foregroundColor: Colors.white,
+          ),
+          child: Text(_submitting ? 'Ending...' : 'End for Resident'),
+        ),
+      ],
+    );
+  }
+}
+
+class _StopServiceForAllDialog extends StatefulWidget {
+  final String serviceName;
+  final int providerId;
+  final int activeRegularCount;
+  final int acceptedExtraCount;
+  final Future<String> Function(String reason) onConfirm;
+
+  const _StopServiceForAllDialog({
+    required this.serviceName,
+    required this.providerId,
+    required this.activeRegularCount,
+    required this.acceptedExtraCount,
+    required this.onConfirm,
+  });
+
+  @override
+  State<_StopServiceForAllDialog> createState() =>
+      _StopServiceForAllDialogState();
+}
+
+class _StopServiceForAllDialogState extends State<_StopServiceForAllDialog> {
+  final TextEditingController _reasonCtrl = TextEditingController();
+  bool _submitting = false;
+  String? _errorText;
+
+  @override
+  void dispose() {
+    _reasonCtrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _confirm() async {
+    if (_submitting) return;
+    setState(() {
+      _submitting = true;
+      _errorText = null;
+    });
+    try {
+      final msg = await widget.onConfirm(_reasonCtrl.text.trim());
+      if (!mounted) return;
+      Navigator.of(context).pop(msg);
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _submitting = false;
+        _errorText = e.toString().replaceFirst('Exception: ', '');
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('Stop Service for All Residents'),
+      content: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              'Stop "${widget.serviceName}" from accepting new requests?',
+              style: const TextStyle(fontWeight: FontWeight.w600),
+            ),
+            const SizedBox(height: 8),
+            Text(
+              '${widget.activeRegularCount} active regular subscription(s) will be affected and each resident will be notified separately.',
+              style: TextStyle(color: Colors.grey.shade800, fontSize: 13),
+            ),
+            if (widget.acceptedExtraCount > 0) ...[
+              const SizedBox(height: 6),
+              Text(
+                '${widget.acceptedExtraCount} already-accepted one-time/extra delivery(s) will remain preserved.',
+                style: TextStyle(color: Colors.blueGrey.shade700, fontSize: 12.5),
+              ),
+            ],
+            const SizedBox(height: 10),
+            TextField(
+              controller: _reasonCtrl,
+              enabled: !_submitting,
+              maxLines: 3,
+              decoration: const InputDecoration(
+                labelText: 'Reason (sent to affected residents)',
+                border: OutlineInputBorder(),
+              ),
+            ),
+            if (_errorText != null) ...[
+              const SizedBox(height: 8),
+              Text(
+                _errorText!,
+                style: TextStyle(color: Colors.red.shade700, fontSize: 12.5),
+              ),
+            ],
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: _submitting ? null : () => Navigator.of(context).pop(),
+          child: const Text('Cancel'),
+        ),
+        ElevatedButton(
+          onPressed: _submitting ? null : _confirm,
+          style: ElevatedButton.styleFrom(
+            backgroundColor: Colors.orange.shade800,
+            foregroundColor: Colors.white,
+          ),
+          child: Text(_submitting ? 'Stopping...' : 'Stop Service'),
+        ),
       ],
     );
   }

@@ -7,6 +7,7 @@ import '../../services/service_schedule_helper.dart';
 import '../../widgets/profile_avatar.dart';
 import '../common/out_of_station_screen.dart';
 import 'resident_add_service.dart';
+import 'resident_price_revisions_screen.dart';
 import 'resident_service_details.dart';
 
 typedef ResidentServicesApiGet = Future<dynamic> Function(String endpoint);
@@ -141,6 +142,37 @@ class _ResidentServicesState extends State<ResidentServices> {
     return ListView(
       padding: const EdgeInsets.fromLTRB(16, 4, 16, 24),
       children: [
+        Card(
+          margin: const EdgeInsets.only(bottom: 12),
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(12),
+          ),
+          child: ListTile(
+            dense: true,
+            leading: Icon(
+              Icons.local_offer_outlined,
+              size: 22,
+              color: Colors.blue.shade700,
+            ),
+            title: const Text(
+              'Price Revisions',
+              style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13.5),
+            ),
+            subtitle: const Text(
+              'View upcoming and applied price updates',
+              style: TextStyle(fontSize: 11.5),
+            ),
+            trailing: const Icon(Icons.chevron_right),
+            onTap: () {
+              Navigator.push(
+                context,
+                MaterialPageRoute(
+                  builder: (_) => const ResidentPriceRevisionsScreen(),
+                ),
+              );
+            },
+          ),
+        ),
         _buildSectionHeader(
           'Active Services',
           activeList.length,

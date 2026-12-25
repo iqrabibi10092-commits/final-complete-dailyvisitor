@@ -2,6 +2,7 @@ import 'dart:typed_data';
 
 import 'package:sqlite3/sqlite3.dart';
 
+import '../../services/ad_feature_config.dart';
 import '../api_router.dart';
 import '../db_manager.dart';
 import '../helpers/app_helpers.dart';
@@ -69,6 +70,20 @@ class AuthHandler {
       }
 
       final normalizedRole = role.trim().toUpperCase();
+      if (normalizedRole == 'ADMIN') {
+        await LocalMediaHelper.safeDeleteProfileImage(uploadedImagePath);
+        return const LocalResponse(403, {
+          'success': false,
+          'message': 'Admin accounts cannot be created via public signup.',
+        });
+      }
+      if (normalizedRole != 'RESIDENT' && normalizedRole != 'PROVIDER') {
+        await LocalMediaHelper.safeDeleteProfileImage(uploadedImagePath);
+        return const LocalResponse(400, {
+          'success': false,
+          'message': 'Role must be Resident or Provider.',
+        });
+      }
       final providerServiceName = normalizedRole == 'PROVIDER'
           ? ((serviceName?.toString().trim().isNotEmpty ?? false)
               ? serviceName.toString().trim()
@@ -170,6 +185,13 @@ class AuthHandler {
     }
 
     final userId = user['user_id'] as int;
+    final roleUpper = (user['role'] ?? '').toString().trim().toUpperCase();
+    if (roleUpper == 'ADMIN' && !isAdsFeatureEnabled) {
+      return const LocalResponse(403, {
+        'success': false,
+        'message': 'Admin and Advertisement features are currently disabled.',
+      });
+    }
     // Migrate legacy plaintext or older sha256_iter hash to PBKDF2-HMAC-SHA256 on login.
     if (!PasswordHashHelper.isCurrentStandard(storedPassword)) {
       final upgradedHash = PasswordHashHelper.hashPassword(userPassword);

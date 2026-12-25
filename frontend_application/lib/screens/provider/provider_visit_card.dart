@@ -40,6 +40,21 @@ class ProviderVisitCard extends StatelessWidget {
     this.cantStartReason,
   });
 
+  /// Consistent delivery time label/format shared across all delivery cards.
+  /// Example: `Delivery Time: 18:00 - 19:00 (Evening)`
+  static String formatDeliveryTime(ProviderVisitModel visit) {
+    final start = visit.time.trim();
+    final end = (visit.toTime ?? '').trim();
+    final timeRange = (end.isNotEmpty && end != start)
+        ? '$start - $end'
+        : start;
+    final slot = (visit.shift ?? '').trim();
+    if (timeRange.isEmpty) return '';
+    return slot.isNotEmpty
+        ? 'Delivery Time: $timeRange ($slot)'
+        : 'Delivery Time: $timeRange';
+  }
+
   void _defaultOnTap(BuildContext context) {
     Navigator.push(
       context,
@@ -70,6 +85,8 @@ class ProviderVisitCard extends StatelessWidget {
           attendanceId: visit.attendanceId,
           attendanceStatus: visit.attendanceStatus,
           residentId: visit.residentId,
+          requestId: visit.requestId,
+          alternativeProduct: visit.alternativeProduct,
           myRating: visit.myRating,
         ),
       ),
@@ -238,53 +255,55 @@ class ProviderVisitCard extends StatelessWidget {
               const SizedBox(height: 6),
 
               // ==========================================
-              // ROW 3: Date and Time together in one compact row
+              // ROW 3: Date and consistent Delivery Time format
               // ==========================================
-              Row(
+              Wrap(
+                spacing: 8,
+                runSpacing: 4,
+                crossAxisAlignment: WrapCrossAlignment.center,
                 children: [
-                  Icon(
-                    Icons.calendar_today_rounded,
-                    size: 12,
-                    color: Colors.blue.shade700,
-                  ),
-                  const SizedBox(width: 4),
-                  Text(
-                    visit.date,
-                    style: const TextStyle(
-                      fontSize: 12,
-                      fontWeight: FontWeight.w500,
-                      color: Color(0xFF1E293B),
-                    ),
-                  ),
-                  Padding(
-                    padding: const EdgeInsets.symmetric(horizontal: 6),
-                    child: Text(
-                      '•',
-                      style: TextStyle(
-                        fontSize: 12,
-                        color: Colors.grey.shade400,
-                        fontWeight: FontWeight.bold,
+                  Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(
+                        Icons.calendar_today_rounded,
+                        size: 12,
+                        color: Colors.blue.shade700,
                       ),
+                      const SizedBox(width: 4),
+                      Text(
+                        visit.date,
+                        style: const TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w500,
+                          color: Color(0xFF1E293B),
+                        ),
+                      ),
+                    ],
+                  ),
+                  if (formatDeliveryTime(visit).isNotEmpty)
+                    Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(
+                          Icons.access_time_rounded,
+                          size: 12,
+                          color: Colors.blue.shade700,
+                        ),
+                        const SizedBox(width: 4),
+                        Flexible(
+                          child: Text(
+                            formatDeliveryTime(visit),
+                            style: const TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.bold,
+                              color: Color(0xFF1E293B),
+                            ),
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        ),
+                      ],
                     ),
-                  ),
-                  Icon(
-                    Icons.access_time_rounded,
-                    size: 12,
-                    color: Colors.blue.shade700,
-                  ),
-                  const SizedBox(width: 4),
-                  Text(
-                    (visit.toTime != null &&
-                            visit.toTime!.isNotEmpty &&
-                            visit.toTime != visit.time)
-                        ? '${visit.time} - ${visit.toTime}'
-                        : visit.time,
-                    style: const TextStyle(
-                      fontSize: 12,
-                      fontWeight: FontWeight.bold,
-                      color: Color(0xFF1E293B),
-                    ),
-                  ),
                 ],
               ),
 
@@ -361,12 +380,9 @@ class ProviderVisitCard extends StatelessWidget {
               ),
 
               // ==========================================
-              // ROW 5: Service window, Priority & Notes as small badges
+              // ROW 5: Priority & Notes as small badges
               // ==========================================
-              if ((visit.toTime != null &&
-                      visit.toTime!.isNotEmpty &&
-                      visit.toTime != visit.time) ||
-                  visit.priorityRank != null ||
+              if (visit.priorityRank != null ||
                   visit.isAlternativeProvider ||
                   (visit.residentMessage != null &&
                       visit.residentMessage!.isNotEmpty)) ...[
@@ -405,29 +421,6 @@ class ProviderVisitCard extends StatelessWidget {
                             color: visit.priorityRank == 1
                                 ? Colors.amber.shade900
                                 : Colors.grey.shade800,
-                          ),
-                        ),
-                      ),
-
-                    // Service delivery window badge
-                    if (visit.toTime != null &&
-                        visit.toTime!.isNotEmpty &&
-                        visit.toTime != visit.time)
-                      Container(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 6,
-                          vertical: 1.5,
-                        ),
-                        decoration: BoxDecoration(
-                          color: Colors.indigo.shade50,
-                          borderRadius: BorderRadius.circular(4),
-                        ),
-                        child: Text(
-                          'Window: ${visit.time} - ${visit.toTime}',
-                          style: TextStyle(
-                            fontSize: 10.5,
-                            fontWeight: FontWeight.w600,
-                            color: Colors.indigo.shade800,
                           ),
                         ),
                       ),
@@ -562,6 +555,50 @@ class ProviderVisitCard extends StatelessWidget {
                       ),
                   ],
                 ),
+              ],
+
+              if (visit.alternativeProduct != null) ...[
+                const SizedBox(height: 6),
+                Builder(builder: (_) {
+                  final ap = visit.alternativeProduct!;
+                  final st = (ap['status'] ?? 'Pending').toString();
+                  final name = (ap['alternative_product_name'] ?? '').toString();
+                  final priceNum = (ap['alternative_price'] as num?)?.toDouble();
+                  final isApproved = st == 'Approved';
+                  final isRejected = st == 'Rejected';
+                  final fg = isApproved
+                      ? Colors.green.shade800
+                      : (isRejected
+                          ? Colors.red.shade700
+                          : Colors.orange.shade900);
+                  final bg = isApproved
+                      ? Colors.green.shade50
+                      : (isRejected
+                          ? Colors.red.shade50
+                          : Colors.orange.shade50);
+                  final label = isApproved
+                      ? 'Approved: $name${priceNum != null ? ' (Rs. ${priceNum.toStringAsFixed(priceNum == priceNum.roundToDouble() ? 0 : 2)})' : ''}'
+                      : (isRejected
+                          ? 'Rejected: $name'
+                          : 'Alternative Suggested: $name • Pending Approval');
+                  return Container(
+                    width: double.infinity,
+                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
+                    decoration: BoxDecoration(
+                      color: bg,
+                      borderRadius: BorderRadius.circular(8),
+                      border: Border.all(color: fg.withValues(alpha: 0.35)),
+                    ),
+                    child: Text(
+                      label,
+                      style: TextStyle(
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.w600,
+                        color: fg,
+                      ),
+                    ),
+                  );
+                }),
               ],
 
               const Divider(height: 12, thickness: 0.6),

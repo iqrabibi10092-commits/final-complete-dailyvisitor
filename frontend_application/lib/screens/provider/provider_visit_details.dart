@@ -1,7 +1,9 @@
 import 'package:flutter/material.dart';
 
+import '../../widgets/emergency_contact_card.dart';
 import '../../widgets/profile_avatar.dart';
 import '../../widgets/rating_dialog.dart';
+import '../../widgets/suggest_alternative_product_dialog.dart';
 import '../../widgets/user_reputation_sheet.dart';
 
 class ProviderVisitDetails extends StatefulWidget {
@@ -27,6 +29,8 @@ class ProviderVisitDetails extends StatefulWidget {
   final int? attendanceId;
   final String? attendanceStatus;
   final int? residentId;
+  final int? requestId;
+  final Map<String, dynamic>? alternativeProduct;
   final Map<String, dynamic>? myRating;
 
   const ProviderVisitDetails({
@@ -53,6 +57,8 @@ class ProviderVisitDetails extends StatefulWidget {
     this.attendanceId,
     this.attendanceStatus,
     this.residentId,
+    this.requestId,
+    this.alternativeProduct,
     this.myRating,
   });
 
@@ -62,12 +68,16 @@ class ProviderVisitDetails extends StatefulWidget {
 
 class _ProviderVisitDetailsState extends State<ProviderVisitDetails> {
   Map<String, dynamic>? _currentRating;
+  Map<String, dynamic>? _altProduct;
 
   @override
   void initState() {
     super.initState();
     _currentRating = widget.myRating != null
         ? Map<String, dynamic>.from(widget.myRating!)
+        : null;
+    _altProduct = widget.alternativeProduct != null
+        ? Map<String, dynamic>.from(widget.alternativeProduct!)
         : null;
   }
 
@@ -583,7 +593,53 @@ class _ProviderVisitDetailsState extends State<ProviderVisitDetails> {
                 ),
               ),
             ],
+            if (widget.requestId != null &&
+                widget.date != null &&
+                status != 'Completed' &&
+                status != 'Confirmed' &&
+                status != 'Auto-confirmed') ...[
+              const SizedBox(height: 12),
+              if (_altProduct != null)
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 6),
+                  child: Text(
+                    'Alternative Product (${_altProduct!['status']}): ${_altProduct!['alternative_product_name']}',
+                    style: TextStyle(
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w600,
+                      color: _altProduct!['status'] == 'Approved'
+                          ? Colors.green.shade800
+                          : (_altProduct!['status'] == 'Rejected'
+                              ? Colors.red.shade700
+                              : Colors.orange.shade900),
+                    ),
+                  ),
+                ),
+              if (_altProduct == null || _altProduct!['status'] == 'Rejected')
+                SizedBox(
+                  width: double.infinity,
+                  child: OutlinedButton.icon(
+                    onPressed: () async {
+                      final created = await showSuggestAlternativeProductDialog(
+                        context,
+                        requestId: widget.requestId!,
+                        deliveryDate: widget.date!,
+                      );
+                      if (created != null && mounted) {
+                        setState(() => _altProduct = created);
+                      }
+                    },
+                    icon: const Icon(Icons.swap_horiz, size: 18),
+                    label: const Text('Suggest Alternative'),
+                  ),
+                ),
+            ],
             if (widget.residentId != null) ...[
+              const SizedBox(height: 12),
+              ProviderEmergencyContactCard(
+                residentId: widget.residentId!,
+                serviceDate: widget.date,
+              ),
               const SizedBox(height: 8),
               SizedBox(
                 width: double.infinity,

@@ -5,11 +5,17 @@ import 'dart:typed_data';
 import 'package:sqlite3/sqlite3.dart';
 
 import 'db_manager.dart';
+import 'features/announcements_feature.dart';
+import 'features/alternative_products_feature.dart';
+import 'features/advertisements_feature.dart';
 import 'features/app_settings_feature.dart';
 import 'features/attendance_history_feature.dart';
 import 'features/attendance_tracking_feature.dart';
 import 'features/auth_feature.dart';
+import 'features/complaints_feature.dart';
+import 'features/emergency_contacts_feature.dart';
 import 'features/friends_feature.dart';
+import 'features/price_revisions_feature.dart';
 import 'features/location_search_feature.dart';
 import 'features/notifications_feature.dart';
 import 'features/payments_feature.dart';
@@ -68,6 +74,9 @@ class LocalBackendRouter {
       try {
         if (!LocalDatabaseManager.instance.isOpen) return;
         AttendanceService.processExpiredConfirmations(
+          LocalDatabaseManager.instance.database,
+        );
+        PriceRevisionsHandler.applyDuePriceRevisions(
           LocalDatabaseManager.instance.database,
         );
       } catch (_) {}
@@ -329,8 +338,30 @@ class LocalBackendRouter {
       }
       if (rest.length == 3 && rest[0] == 'service') {
         final pid = int.tryParse(rest[1]) ?? 0;
-        if (rest[2] == 'deactivate' && (method == 'PATCH' || method == 'PUT')) {
-          return ProviderHandler.setProviderServiceStatus(db, pid, isActive: false);
+        if (rest[2] == 'active-residents' && method == 'GET') {
+          return ProviderHandler.getActiveRegularResidentsForOffering(
+            db,
+            pid,
+            headers: headers,
+            query: query,
+          );
+        }
+        if (rest[2] == 'end-resident' && method == 'POST') {
+          return ProviderHandler.endServiceForOneResident(
+            db,
+            pid,
+            headers: headers,
+            body: body,
+          );
+        }
+        if (rest[2] == 'deactivate' && (method == 'PATCH' || method == 'PUT' || method == 'POST')) {
+          return ProviderHandler.setProviderServiceStatus(
+            db,
+            pid,
+            isActive: false,
+            headers: headers,
+            body: body,
+          );
         }
         if (rest[2] == 'reactivate' && (method == 'PATCH' || method == 'PUT')) {
           return ProviderHandler.setProviderServiceStatus(db, pid, isActive: true);
@@ -696,7 +727,12 @@ class LocalBackendRouter {
         );
       }
       if (rest.length == 2 && rest[0] == 'user' && method == 'GET') {
-        return RatingsHandler.getUserReputation(db, int.tryParse(rest[1]) ?? 0);
+        return RatingsHandler.getUserReputation(
+          db,
+          int.tryParse(rest[1]) ?? 0,
+          headers: headers,
+          query: query,
+        );
       }
     }
 
@@ -1049,6 +1085,17 @@ class LocalBackendRouter {
             'user_id': int.tryParse(headerUserId) ?? headerUserId,
         });
       }
+      if (rest.length == 1 && rest[0] == 'split-service' && method == 'POST') {
+        return FriendsHandler.splitService(db, {
+          ...body,
+          if (body['owner_user_id'] == null &&
+              body['requester_user_id'] == null &&
+              body['user_id'] == null &&
+              headerUserId != null &&
+              headerUserId.trim().isNotEmpty)
+            'owner_user_id': int.tryParse(headerUserId) ?? headerUserId,
+        });
+      }
       if (rest.length == 1 && rest[0] == 'share-service' && method == 'POST') {
         return FriendsHandler.shareService(db, {
           ...body,
@@ -1100,6 +1147,304 @@ class LocalBackendRouter {
       }
       if (rest.length == 1 && rest[0] == 'shared-services' && method == 'GET') {
         return FriendsHandler.getSharedServices(db, effectiveQuery);
+      }
+    }
+
+    // 15. /api/ads/* (Provider Service Advertisements & Admin Settings)
+    if (module == 'ads') {
+      if (rest.length == 1 && rest[0] == 'settings' && method == 'GET') {
+        return AdvertisementsHandler.getSettings(db);
+      }
+      if (rest.length == 1 && rest[0] == 'settings' && (method == 'PUT' || method == 'POST')) {
+        return AdvertisementsHandler.updateSettings(db, headers: headers, body: body);
+      }
+      if (rest.length == 1 && rest[0] == 'requests' && method == 'GET') {
+        return AdvertisementsHandler.listRequests(db, headers: headers, query: query);
+      }
+      if (rest.length == 1 && rest[0] == 'requests' && method == 'POST') {
+        return AdvertisementsHandler.createAdRequest(db, headers: headers, body: body);
+      }
+      if (rest.length == 3 &&
+          rest[0] == 'requests' &&
+          rest[2] == 'review' &&
+          method == 'POST') {
+        return AdvertisementsHandler.adminReviewRequest(
+          db,
+          adRequestId: int.tryParse(rest[1]) ?? 0,
+          headers: headers,
+          body: body,
+        );
+      }
+      if (rest.length == 1 && rest[0] == 'wallet' && method == 'GET') {
+        return AdvertisementsHandler.getWallet(db, headers: headers, query: query);
+      }
+      if (rest.length == 2 &&
+          rest[0] == 'wallet' &&
+          rest[1] == 'add' &&
+          method == 'POST') {
+        return AdvertisementsHandler.addWalletBalance(
+          db,
+          headers: headers,
+          body: body,
+        );
+      }
+      if (rest.length == 3 &&
+          rest[0] == 'requests' &&
+          rest[2] == 'payment-summary' &&
+          method == 'GET') {
+        return AdvertisementsHandler.getPaymentSummary(
+          db,
+          adRequestId: int.tryParse(rest[1]) ?? 0,
+          headers: headers,
+          query: query,
+        );
+      }
+      if (rest.length == 3 &&
+          rest[0] == 'requests' &&
+          rest[2] == 'pay' &&
+          method == 'POST') {
+        return AdvertisementsHandler.submitDemoPayment(
+          db,
+          adRequestId: int.tryParse(rest[1]) ?? 0,
+          headers: headers,
+          body: body,
+        );
+      }
+      if (rest.length == 3 &&
+          rest[0] == 'requests' &&
+          rest[2] == 'payment-review' &&
+          method == 'POST') {
+        return AdvertisementsHandler.adminReviewPayment(
+          db,
+          adRequestId: int.tryParse(rest[1]) ?? 0,
+          headers: headers,
+          body: body,
+        );
+      }
+      if (rest.length == 1 && rest[0] == 'eligible' && method == 'GET') {
+        final resId = int.tryParse(
+              (query['resident_id'] ?? query['user_id'] ?? headers['x-user-id'] ?? '').trim(),
+            ) ??
+            0;
+        final subId = int.tryParse((query['subservice_id'] ?? '').trim());
+        return AdvertisementsHandler.getEligibleAdsForResident(
+          db,
+          residentUserId: resId,
+          subserviceId: subId,
+        );
+      }
+      if (rest.length == 3 &&
+          rest[0] == 'requests' &&
+          rest[2] == 'view' &&
+          method == 'POST') {
+        return AdvertisementsHandler.recordAdView(
+          db,
+          adRequestId: int.tryParse(rest[1]) ?? 0,
+          headers: headers,
+          body: body,
+        );
+      }
+    }
+
+    // 10. /api/complaints/* (Resident and assigned Service Provider only)
+    if (module == 'complaints') {
+      if (rest.isEmpty && method == 'POST') {
+        return ComplaintsHandler.createComplaint(
+          db,
+          headers: headers,
+          body: body,
+          imageFile: imageFile,
+          imageBytes: imageBytes,
+          imageFilename: imageFilename,
+        );
+      }
+      if (rest.length == 1 && rest[0] == 'my' && method == 'GET') {
+        return ComplaintsHandler.getMyComplaints(db, headers: headers);
+      }
+      if (rest.length == 1 && rest[0] == 'provider' && method == 'GET') {
+        return ComplaintsHandler.getProviderComplaints(
+          db,
+          headers: headers,
+          query: query,
+        );
+      }
+      if (rest.length == 1 &&
+          rest[0] == 'eligible-services' &&
+          method == 'GET') {
+        return ComplaintsHandler.getEligibleSubscribedServices(
+          db,
+          headers: headers,
+        );
+      }
+      if (rest.length == 1 && rest[0] == 'deliveries' && method == 'GET') {
+        return ComplaintsHandler.getResidentDeliveriesForComplaint(
+          db,
+          headers: headers,
+          query: query,
+        );
+      }
+      if (rest.length == 2 &&
+          rest[1] == 'provider-action' &&
+          (method == 'PUT' || method == 'POST')) {
+        final cid = int.tryParse(rest[0]);
+        if (cid != null && cid > 0) {
+          return ComplaintsHandler.providerRespondToComplaint(
+            db,
+            complaintId: cid,
+            headers: headers,
+            body: body,
+          );
+        }
+      }
+      if (rest.length == 1 && method == 'GET') {
+        final cid = int.tryParse(rest[0]);
+        if (cid != null && cid > 0) {
+          return ComplaintsHandler.getComplaintDetails(
+            db,
+            complaintId: cid,
+            headers: headers,
+          );
+        }
+      }
+    }
+
+    // 11. /api/emergency-contacts/* (Resident and assigned Service Provider only; no Admin)
+    if (module == 'emergency-contacts') {
+      if (rest.length == 1 && rest[0] == 'my') {
+        if (method == 'GET') {
+          return EmergencyContactsHandler.getMyEmergencyContact(
+            db,
+            headers: headers,
+          );
+        }
+        if (method == 'POST' || method == 'PUT') {
+          return EmergencyContactsHandler.upsertMyEmergencyContact(
+            db,
+            headers: headers,
+            body: body,
+          );
+        }
+        if (method == 'DELETE') {
+          return EmergencyContactsHandler.deleteMyEmergencyContact(
+            db,
+            headers: headers,
+          );
+        }
+      }
+      if (rest.length == 2 && rest[0] == 'resident' && method == 'GET') {
+        final residentId = int.tryParse(rest[1]) ?? 0;
+        return EmergencyContactsHandler.getForAssignedProvider(
+          db,
+          residentId: residentId,
+          headers: headers,
+          serviceDate: query['date'],
+        );
+      }
+    }
+
+    // 12. /api/price-revisions/* (Service Provider and Resident only; no Admin)
+    if (module == 'price-revisions') {
+      if (rest.isEmpty && method == 'POST') {
+        return PriceRevisionsHandler.announcePriceRevision(
+          db,
+          headers: headers,
+          body: body,
+        );
+      }
+      if (rest.length == 2 &&
+          rest[0] == 'provider' &&
+          rest[1] == 'offerings' &&
+          method == 'GET') {
+        return PriceRevisionsHandler.getProviderOfferings(
+          db,
+          headers: headers,
+        );
+      }
+      if (rest.length == 1 && rest[0] == 'provider' && method == 'GET') {
+        return PriceRevisionsHandler.getProviderRevisions(
+          db,
+          headers: headers,
+        );
+      }
+      if (rest.length == 1 && rest[0] == 'resident' && method == 'GET') {
+        return PriceRevisionsHandler.getResidentRevisions(
+          db,
+          headers: headers,
+        );
+      }
+    }
+
+    // 13. /api/alternative-products/* (Service Provider and Resident only; no Admin)
+    if (module == 'alternative-products') {
+      if (rest.length == 1 && rest[0] == 'options' && method == 'GET') {
+        return AlternativeProductsHandler.getOptions(
+          db,
+          headers: headers,
+          query: query,
+        );
+      }
+      if (rest.isEmpty && method == 'POST') {
+        return AlternativeProductsHandler.createSuggestion(
+          db,
+          headers: headers,
+          body: body,
+        );
+      }
+      if (rest.length == 2 && rest[1] == 'respond' && method == 'POST') {
+        return AlternativeProductsHandler.respondToSuggestion(
+          db,
+          suggestionId: int.tryParse(rest[0]) ?? 0,
+          headers: headers,
+          body: body,
+        );
+      }
+      if (rest.length == 1 && rest[0] == 'for-delivery' && method == 'GET') {
+        return AlternativeProductsHandler.getForDelivery(
+          db,
+          headers: headers,
+          query: query,
+        );
+      }
+    }
+
+    // 14. /api/announcements/* (gated by existing isAdsFeatureEnabled flag)
+    if (module == 'announcements') {
+      if (rest.length == 2 &&
+          rest[0] == 'admin' &&
+          rest[1] == 'targets' &&
+          method == 'GET') {
+        return AnnouncementsHandler.getTargets(db, headers: headers);
+      }
+      if (rest.length == 1 && rest[0] == 'composer-options' && method == 'GET') {
+        return AnnouncementsHandler.getComposerOptions(db, headers: headers);
+      }
+      if (rest.length == 1 && rest[0] == 'admin' && method == 'GET') {
+        return AnnouncementsHandler.getAdminAnnouncements(db, headers: headers);
+      }
+      if (rest.isEmpty && method == 'POST') {
+        return AnnouncementsHandler.createAnnouncement(
+          db,
+          headers: headers,
+          body: body,
+        );
+      }
+      if (rest.length == 1 && (method == 'PUT' || method == 'PATCH')) {
+        return AnnouncementsHandler.updateAnnouncement(
+          db,
+          announcementId: int.tryParse(rest[0]) ?? 0,
+          headers: headers,
+          body: body,
+        );
+      }
+      if (rest.length == 1 && method == 'DELETE') {
+        return AnnouncementsHandler.deleteAnnouncement(
+          db,
+          announcementId: int.tryParse(rest[0]) ?? 0,
+          headers: headers,
+        );
+      }
+      if (rest.length == 1 && rest[0] == 'feed' && method == 'GET') {
+        return AnnouncementsHandler.getUserFeed(db, headers: headers);
       }
     }
 
@@ -1229,6 +1574,7 @@ class LocalBackendRouter {
         );
       }
     }
+
     return LocalResponse(404, {
       'success': false,
       'message': 'Unknown local visits route: $method /${rest.join('/')}',

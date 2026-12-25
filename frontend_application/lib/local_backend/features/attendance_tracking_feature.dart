@@ -6,6 +6,8 @@ import '../db_manager.dart';
 import '../helpers/app_helpers.dart';
 import '../helpers/date_and_sharing_helpers.dart';
 import '../helpers/schedule_helpers.dart';
+import 'alternative_products_feature.dart';
+import 'price_revisions_feature.dart';
 
 class AttendanceStatuses {
   static const String scheduled = 'Scheduled';
@@ -39,9 +41,9 @@ class AttendanceService {
   ) {
     final parsed = JsonScheduleHelper.parseSelectedDaysSafe(srRow['selected_days']);
     final paymentType = determinePaymentType(parsed);
-    final rawPrice = double.tryParse(
-            (srRow['service_price'] ?? srRow['unit_price'] ?? 0).toString()) ??
-        0.0;
+    final srPrice = double.tryParse((srRow['service_price'] ?? 0).toString()) ?? 0.0;
+    final spPrice = double.tryParse((srRow['unit_price'] ?? 0).toString()) ?? 0.0;
+    final rawPrice = srPrice > 0 ? srPrice : spPrice;
     final unitPrice = rawPrice < 0 ? 0.0 : rawPrice;
     final priceUnit =
         (srRow['price_unit'] ?? srRow['subservice_unit'] ?? 'unit').toString().trim();
@@ -375,6 +377,9 @@ class AttendanceService {
     required dynamic providerUserId,
     String? reason,
     int? deadlineSeconds,
+    bool deliverAsAlternative = false,
+    int? alternativeSuggestionId,
+    String? deliveredProductName,
   }) {
     final reqId = int.tryParse(requestId?.toString() ?? '');
     final provUserId = int.tryParse(providerUserId?.toString() ?? '');
@@ -510,6 +515,91 @@ class AttendanceService {
       }
 
       final pricing = extractDeliveryQuantityAndRate(srRow, dateStr);
+      final offeringIdForRate = PriceRevisionsHandler.resolveOfferingId(
+            txDb,
+            providerIdOrUserId: srRow['provider_id'],
+            subServiceId: srRow['sub_service_id'],
+          ) ??
+          0;
+      final revisedRate = offeringIdForRate > 0
+          ? PriceRevisionsHandler.resolveEffectivePriceForDate(
+              txDb,
+              providerOfferingId: offeringIdForRate,
+              dateStr: dateStr,
+            )
+          : null;
+      var effectiveProductName = serviceDisplay;
+      var effectiveUnitPrice = revisedRate ?? (pricing['unitPrice'] as double);
+
+      // Enforce Alternative Product Approval gate inside the transaction.
+      final altSuggestion = AlternativeProductsHandler.getSuggestionForDelivery(
+        txDb,
+        reqId,
+        dateStr,
+      );
+      final altStatus = altSuggestion?['status']?.toString();
+      final altName = (altSuggestion?['alternative_product_name'] ?? '')
+          .toString()
+          .trim();
+      final requestedName = (deliveredProductName ?? '').toString().trim();
+      final wantsAlternative = deliverAsAlternative ||
+          alternativeSuggestionId != null ||
+          (requestedName.isNotEmpty &&
+              requestedName.toLowerCase() != serviceDisplay.toLowerCase());
+
+      if (wantsAlternative) {
+        if (altSuggestion == null) {
+          return {
+            'ok': false,
+            'statusCode': 409,
+            'message':
+                'No approved alternative product exists for this delivery date.',
+          };
+        }
+        if (altStatus == 'Pending') {
+          return {
+            'ok': false,
+            'statusCode': 409,
+            'message':
+                'Resident approval is still pending for alternative product "$altName". Do not deliver the replacement yet.',
+          };
+        }
+        if (altStatus == 'Rejected') {
+          return {
+            'ok': false,
+            'statusCode': 409,
+            'message':
+                'Resident rejected alternative product "$altName". Deliver the original product or mark Unable.',
+          };
+        }
+        if (alternativeSuggestionId != null &&
+            (altSuggestion['suggestion_id'] as num?)?.toInt() !=
+                alternativeSuggestionId) {
+          return {
+            'ok': false,
+            'statusCode': 409,
+            'message':
+                'Alternative suggestion ID does not match the approved suggestion for this delivery.',
+          };
+        }
+        if (requestedName.isNotEmpty &&
+            requestedName.toLowerCase() != altName.toLowerCase()) {
+          return {
+            'ok': false,
+            'statusCode': 409,
+            'message':
+                'Only the approved alternative "$altName" may be delivered for this date.',
+          };
+        }
+        // Lock the APPROVED alternative's name and price for THIS delivery only.
+        effectiveProductName = altName;
+        effectiveUnitPrice =
+            (altSuggestion['alternative_price'] as num).toDouble();
+      } else if (altStatus == 'Approved' && altName.isNotEmpty) {
+        // Guard: if client didn't explicitly flag original product, still allow
+        // explicit original delivery; otherwise leave original name/price intact.
+      }
+
       final appNow = AppClockHelper.getAppNow(txDb);
       final deadlineDt = appNow.add(Duration(seconds: ttl));
       final nowUtcIso = DateTime.now().toUtc().toIso8601String();
@@ -532,10 +622,10 @@ class AttendanceService {
             srRow['resident_id'],
             provUserId,
             srRow['sub_service_id'],
-            serviceDisplay,
+            effectiveProductName,
             dateStr,
             pricing['quantity'],
-            pricing['unitPrice'],
+            effectiveUnitPrice,
             pricing['priceUnit'],
             nowUtcIso,
             deadlineIso,
@@ -548,7 +638,7 @@ class AttendanceService {
         final updRes = txDb.select(
           '''
           UPDATE DeliveryAttendances
-          SET provider_user_id = ?, billable_quantity = ?, unit_price = ?,
+          SET provider_user_id = ?, service_name = ?, billable_quantity = ?, unit_price = ?,
               attendance_status = 'Awaiting Resident', provider_confirmed = 1,
               provider_confirmed_at = ?, confirmation_deadline = ?, updated_at = ?
           WHERE attendance_id = ?
@@ -556,8 +646,9 @@ class AttendanceService {
           ''',
           [
             provUserId,
+            effectiveProductName,
             pricing['quantity'],
-            pricing['unitPrice'],
+            effectiveUnitPrice,
             nowUtcIso,
             deadlineIso,
             nowUtcIso,
@@ -700,24 +791,56 @@ class AttendanceService {
         srRow['resident_id'] as int?,
         srRow['provider_user_id'] as int?,
       );
-      final targets = <int>{srRow['resident_id'] as int};
-      if (altCompInfo.hasAlternateRecipient &&
-          altCompInfo.alternateRecipientUserId != null) {
-        targets.add(altCompInfo.alternateRecipientUserId!);
-      }
+      final splitRecipients =
+          AlternateAssignmentHelper.resolveAllSplitRecipientsForDate(
+        parsed,
+        dateStr,
+      );
+      if (splitRecipients.isNotEmpty) {
+        // Split Service rule: notify ONLY the split Alternates, each with
+        // their OWN allocated quantity. Original Resident must NOT receive
+        // delivery completion notifications.
+        for (final splitEntry in splitRecipients) {
+          final targetUid = int.tryParse(
+            (splitEntry['recipient_user_id'] ?? '').toString(),
+          );
+          if (targetUid == null || targetUid <= 0) continue;
+          final allocQty = (splitEntry['quantity'] ?? '').toString().trim();
+          final qtyLabel = allocQty.isNotEmpty
+              ? allocQty
+              : '${pricing['quantity']} ${pricing['priceUnit']}';
+          _insertNotificationIfMissing(
+            txDb,
+            userId: targetUid,
+            senderUserId: provUserId,
+            requestId: reqId,
+            deliveryDate: dateStr,
+            type: 'ServiceCompleted',
+            title: 'Confirm Delivery Received',
+            message:
+                '${srRow['provider_name']} marked $serviceDisplay ($qtyLabel) complete for $dateStr. Please confirm Delivered or Not Delivered within 24 hours.',
+          );
+        }
+      } else {
+        final targets = <int>{srRow['resident_id'] as int};
+        if (altCompInfo.hasAlternateRecipient &&
+            altCompInfo.alternateRecipientUserId != null) {
+          targets.add(altCompInfo.alternateRecipientUserId!);
+        }
 
-      for (final targetUid in targets) {
-        _insertNotificationIfMissing(
-          txDb,
-          userId: targetUid,
-          senderUserId: provUserId,
-          requestId: reqId,
-          deliveryDate: dateStr,
-          type: 'ServiceCompleted',
-          title: 'Confirm Delivery Received',
-          message:
-              '${srRow['provider_name']} marked $serviceDisplay (${pricing['quantity']} ${pricing['priceUnit']}) complete for $dateStr. Please confirm Delivered or Not Delivered within 24 hours.',
-        );
+        for (final targetUid in targets) {
+          _insertNotificationIfMissing(
+            txDb,
+            userId: targetUid,
+            senderUserId: provUserId,
+            requestId: reqId,
+            deliveryDate: dateStr,
+            type: 'ServiceCompleted',
+            title: 'Confirm Delivery Received',
+            message:
+                '${srRow['provider_name']} marked $serviceDisplay (${pricing['quantity']} ${pricing['priceUnit']}) complete for $dateStr. Please confirm Delivered or Not Delivered within 24 hours.',
+          );
+        }
       }
 
       return {

@@ -61,6 +61,7 @@ class RatingDialog extends StatefulWidget {
 class _RatingDialogState extends State<RatingDialog> {
   late int _selectedStars;
   late TextEditingController _commentController;
+  bool _isPublic = true;
   bool _isSubmitting = false;
   String? _errorText;
 
@@ -76,6 +77,15 @@ class _RatingDialogState extends State<RatingDialog> {
     _commentController = TextEditingController(
       text: widget.existingRating?['comment']?.toString() ?? '',
     );
+    final rawPub = widget.existingRating?['is_public'];
+    if (rawPub == false ||
+        rawPub == 0 ||
+        rawPub?.toString().trim().toLowerCase() == 'false' ||
+        rawPub?.toString().trim() == '0') {
+      _isPublic = false;
+    } else {
+      _isPublic = true;
+    }
   }
 
   @override
@@ -106,6 +116,7 @@ class _RatingDialogState extends State<RatingDialog> {
           body: {
             'stars': _selectedStars,
             'comment': comment.isEmpty ? null : comment,
+            'is_public': _isPublic,
           },
         );
       } else {
@@ -116,6 +127,7 @@ class _RatingDialogState extends State<RatingDialog> {
             'attendance_id': widget.attendanceId,
             'stars': _selectedStars,
             'comment': comment.isEmpty ? null : comment,
+            'is_public': _isPublic,
           },
         );
       }
@@ -128,6 +140,7 @@ class _RatingDialogState extends State<RatingDialog> {
               'attendance_id': widget.attendanceId,
               'stars': _selectedStars,
               'comment': comment.isEmpty ? null : comment,
+              'is_public': _isPublic,
             };
       Navigator.pop(context, saved);
     } catch (e) {
@@ -190,6 +203,41 @@ class _RatingDialogState extends State<RatingDialog> {
                 hintText: 'Share your experience...',
                 border: OutlineInputBorder(),
               ),
+            ),
+            const SizedBox(height: 6),
+            Row(
+              children: [
+                const Text(
+                  'Visibility:',
+                  style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600),
+                ),
+                const SizedBox(width: 8),
+                ChoiceChip(
+                  key: const Key('rating_visibility_public'),
+                  label: const Text('Public', style: TextStyle(fontSize: 12)),
+                  selected: _isPublic,
+                  visualDensity: VisualDensity.compact,
+                  onSelected: _isSubmitting
+                      ? null
+                      : (_) => setState(() => _isPublic = true),
+                ),
+                const SizedBox(width: 6),
+                ChoiceChip(
+                  key: const Key('rating_visibility_private'),
+                  label: const Text('Private', style: TextStyle(fontSize: 12)),
+                  selected: !_isPublic,
+                  visualDensity: VisualDensity.compact,
+                  onSelected: _isSubmitting
+                      ? null
+                      : (_) => setState(() => _isPublic = false),
+                ),
+              ],
+            ),
+            Text(
+              _isPublic
+                  ? 'Visible on the user\'s profile. Star rating always counts.'
+                  : 'Comment visible only to you and the recipient. Star rating always counts.',
+              style: TextStyle(fontSize: 11, color: Colors.grey.shade600),
             ),
             if (_errorText != null) ...[
               const SizedBox(height: 6),

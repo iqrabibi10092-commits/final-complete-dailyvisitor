@@ -548,91 +548,96 @@ class _ResidentShiftDeliveriesScreenState
               const SizedBox(height: 10),
               const Divider(height: 1, color: Color(0xFFF1F5F9)),
               const SizedBox(height: 9),
-              Row(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Icon(
-                    Icons.event_note_rounded,
-                    size: 15,
-                    color: Colors.blue.shade700,
-                  ),
-                  const SizedBox(width: 6),
-                  const Text(
-                    "Days: ",
-                    style: TextStyle(
-                      fontSize: 12.5,
-                      fontWeight: FontWeight.bold,
-                      color: Color(0xFF334155),
-                    ),
-                  ),
-                  Expanded(
-                    child: Text(
-                      deliveryDaysStr,
-                      style: TextStyle(
-                        fontSize: 12.5,
-                        fontWeight: FontWeight.w600,
-                        color: Colors.blue.shade900,
-                      ),
-                    ),
-                  ),
-                ],
-              ),
-              if (shiftStr.isNotEmpty || quantityStr.isNotEmpty) ...[
-                const SizedBox(height: 7),
-                Wrap(
-                  spacing: 8,
-                  runSpacing: 4,
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                decoration: BoxDecoration(
+                  color: Colors.blue.shade50.withValues(alpha: 0.45),
+                  borderRadius: BorderRadius.circular(8),
+                  border: Border.all(color: Colors.blue.shade100),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    if (shiftStr.isNotEmpty)
-                      Container(
-                        padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2.5),
-                        decoration: BoxDecoration(
-                          color: const Color(0xFFF8FAFC),
-                          borderRadius: BorderRadius.circular(6),
-                          border: Border.all(color: const Color(0xFFE2E8F0)),
-                        ),
+                    Text(
+                      'Weekly Schedule (Day & Quantity)',
+                      style: TextStyle(
+                        fontSize: 10.5,
+                        fontWeight: FontWeight.bold,
+                        color: Colors.blue.shade800,
+                      ),
+                    ),
+                    const SizedBox(height: 5),
+                    ...ServiceScheduleHelper.getAllWeekdayQuantities(sub).map((dq) {
+                      final isSched = dq['is_scheduled'] == true;
+                      return Padding(
+                        padding: const EdgeInsets.symmetric(vertical: 2),
                         child: Row(
-                          mainAxisSize: MainAxisSize.min,
+                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
                           children: [
-                            Icon(Icons.schedule_rounded, size: 12, color: Colors.blueGrey.shade600),
-                            const SizedBox(width: 4),
                             Text(
-                              "Shift: $shiftStr",
+                              dq['day'].toString(),
                               style: TextStyle(
-                                fontSize: 11.5,
-                                fontWeight: FontWeight.w600,
-                                color: Colors.blueGrey.shade800,
+                                fontSize: 12,
+                                fontWeight:
+                                    isSched ? FontWeight.w600 : FontWeight.w400,
+                                color: isSched
+                                    ? const Color(0xFF0F172A)
+                                    : Colors.grey.shade500,
+                              ),
+                            ),
+                            Text(
+                              dq['quantity'].toString(),
+                              style: TextStyle(
+                                fontSize: 12,
+                                fontWeight:
+                                    isSched ? FontWeight.bold : FontWeight.w400,
+                                color: isSched
+                                    ? Colors.blue.shade800
+                                    : Colors.grey.shade500,
                               ),
                             ),
                           ],
                         ),
-                      ),
-                    if (quantityStr.isNotEmpty)
-                      Container(
-                        padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2.5),
-                        decoration: BoxDecoration(
-                          color: Colors.blue.shade50,
-                          borderRadius: BorderRadius.circular(6),
-                          border: Border.all(color: Colors.blue.shade100),
-                        ),
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Icon(Icons.scale_rounded, size: 12, color: Colors.blue.shade700),
-                            const SizedBox(width: 4),
-                            Text(
-                              "Qty: $quantityStr",
-                              style: TextStyle(
-                                fontSize: 11.5,
-                                fontWeight: FontWeight.bold,
-                                color: Colors.blue.shade800,
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
+                      );
+                    }),
                   ],
                 ),
+              ),
+              if (shiftStr.isNotEmpty ||
+                  ServiceScheduleHelper.formatTimeWindow(sub).isNotEmpty) ...[
+                const SizedBox(height: 7),
+                Builder(builder: (_) {
+                  final tw = ServiceScheduleHelper.formatTimeWindow(sub);
+                  final label = tw.isNotEmpty
+                      ? (shiftStr.isNotEmpty &&
+                              !tw.toLowerCase().contains(shiftStr.toLowerCase())
+                          ? '$tw ($shiftStr)'
+                          : tw)
+                      : shiftStr;
+                  return Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                    decoration: BoxDecoration(
+                      color: Colors.blue.shade50,
+                      borderRadius: BorderRadius.circular(6),
+                      border: Border.all(color: Colors.blue.shade100),
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(Icons.schedule_rounded, size: 13, color: Colors.blue.shade700),
+                        const SizedBox(width: 5),
+                        Text(
+                          'Delivery Time: $label',
+                          style: TextStyle(
+                            fontSize: 11.5,
+                            fontWeight: FontWeight.w600,
+                            color: Colors.blue.shade900,
+                          ),
+                        ),
+                      ],
+                    ),
+                  );
+                }),
               ],
               if (extras.isNotEmpty) ...[
                 const SizedBox(height: 10),

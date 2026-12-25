@@ -34,6 +34,7 @@ class ProviderVisitModel {
   final String? residentImage;
   final int? attendanceId;
   final int? residentId;
+  final Map<String, dynamic>? alternativeProduct;
   final Map<String, dynamic>? myRating;
   final String? attendanceStatus;
   final int? secondsRemaining;
@@ -46,12 +47,16 @@ class ProviderVisitModel {
   final int? deliverToUserId;
   final String? deliverToName;
   final String? sharedNote;
+  final String requestKind;
+
+  bool get isExtra => requestKind.trim().toLowerCase() == 'extra';
 
   const ProviderVisitModel({
     required this.requestId,
     this.visitId,
     this.attendanceId,
     this.residentId,
+    this.alternativeProduct,
     this.myRating,
     required this.clientName,
     String? visitorName,
@@ -95,6 +100,7 @@ class ProviderVisitModel {
     this.deliverToUserId,
     this.deliverToName,
     this.sharedNote,
+    this.requestKind = 'Regular',
   }) : visitorName = visitorName ?? clientName;
 
   String get areaCityDisplay {
@@ -199,6 +205,7 @@ class ProviderVisitModel {
       disputeReason: disputeReason ?? this.disputeReason,
       isDelayed: isDelayed ?? this.isDelayed,
       delayMinutes: delayMinutes ?? this.delayMinutes,
+      alternativeProduct: alternativeProduct,
     );
   }
 
@@ -293,6 +300,9 @@ class ProviderVisitModel {
       myRating: json['my_rating'] is Map
           ? Map<String, dynamic>.from(json['my_rating'] as Map)
           : null,
+      alternativeProduct: json['alternative_product'] is Map
+          ? Map<String, dynamic>.from(json['alternative_product'] as Map)
+          : null,
       attendanceStatus: json['attendance_status']?.toString(),
       secondsRemaining: json['seconds_remaining'] is int
           ? json['seconds_remaining'] as int
@@ -310,6 +320,7 @@ class ProviderVisitModel {
           : int.tryParse(json['deliver_to_user_id']?.toString() ?? ''),
       deliverToName: json['deliver_to_name']?.toString(),
       sharedNote: json['shared_note']?.toString(),
+      requestKind: (json['request_kind'] ?? 'Regular').toString(),
     );
   }
 }

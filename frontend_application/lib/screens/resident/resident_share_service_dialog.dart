@@ -78,6 +78,14 @@ class _ResidentShareServiceDialogState
   final TextEditingController _quantityController =
       TextEditingController(text: '1');
   final TextEditingController _notesController = TextEditingController();
+  bool _isSplitMode = false;
+  int? _secondFriendId;
+  bool _isLoadingSecondAddress = false;
+  bool _hasSecondSavedAddress = false;
+  String _secondFriendAddress = '';
+  String? _secondAddressError;
+  final TextEditingController _splitQty1Controller = TextEditingController();
+  final TextEditingController _splitQty2Controller = TextEditingController();
   String _selectedShift = 'Morning';
   DateTime _selectedDate = AppClockService.instance.now;
   final List<DateTime> _selectedDates = <DateTime>[];
@@ -117,6 +125,8 @@ class _ResidentShareServiceDialogState
   void dispose() {
     _quantityController.dispose();
     _notesController.dispose();
+    _splitQty1Controller.dispose();
+    _splitQty2Controller.dispose();
     super.dispose();
   }
 
@@ -387,6 +397,52 @@ class _ResidentShareServiceDialogState
     });
   }
 
+  double? _parsePositiveNum(String raw) {
+    final m = RegExp(r'^(\d+(?:\.\d+)?)').firstMatch(raw.trim());
+    if (m == null) return null;
+    final val = double.tryParse(m.group(1)!);
+    if (val == null || val <= 0) return null;
+    return val;
+  }
+
+  Future<void> _loadSecondFriendAddress(int friendId) async {
+    if (!mounted) return;
+    setState(() {
+      _isLoadingSecondAddress = true;
+      _hasSecondSavedAddress = false;
+      _secondFriendAddress = '';
+      _secondAddressError = null;
+    });
+    try {
+      final res = await _get('/api/resident/location/$friendId');
+      if (!mounted || _secondFriendId != friendId) return;
+      final loc = (res is Map) ? res['location'] : null;
+      if (loc is Map) {
+        final formatted = _formatLocationParts(Map<String, dynamic>.from(loc));
+        if (formatted.isNotEmpty) {
+          setState(() {
+            _secondFriendAddress = formatted;
+            _hasSecondSavedAddress = true;
+            _isLoadingSecondAddress = false;
+            _secondAddressError = null;
+          });
+          return;
+        }
+      }
+      setState(() {
+        _isLoadingSecondAddress = false;
+        _secondAddressError =
+            'Selected Alternate 2 has no saved delivery address.';
+      });
+    } catch (_) {
+      if (!mounted || _secondFriendId != friendId) return;
+      setState(() {
+        _isLoadingSecondAddress = false;
+        _secondAddressError = 'Could not load Alternate 2 address.';
+      });
+    }
+  }
+
   Future<void> _submit() async {
     if (_selectedFriendId == null) {
       setState(() => _submitError = 'Please select a friend first.');
@@ -430,6 +486,83 @@ class _ResidentShareServiceDialogState
       ..sort();
 
     try {
+      if (_isSplitMode) {
+        if (_secondFriendId == null || _secondFriendId == _selectedFriendId) {
+          setState(() {
+            _isSubmitting = false;
+            _submitError = 'Please select two different Alternates for Split Service.';
+          });
+          return;
+        }
+        if (!_hasSecondSavedAddress || _secondFriendAddress.trim().isEmpty) {
+          setState(() {
+            _isSubmitting = false;
+            _submitError = _secondAddressError ??
+                'Alternate 2 has no saved delivery address.';
+          });
+          return;
+        }
+        final origVal = _parsePositiveNum(qtyText);
+        final q1Text = _splitQty1Controller.text.trim();
+        final q2Text = _splitQty2Controller.text.trim();
+        final q1Val = _parsePositiveNum(q1Text);
+        final q2Val = _parsePositiveNum(q2Text);
+        if (origVal == null || q1Val == null || q2Val == null) {
+          setState(() {
+            _isSubmitting = false;
+            _submitError =
+                'Please enter valid positive quantities for both Alternates.';
+          });
+          return;
+        }
+        if ((q1Val + q2Val - origVal).abs() > 0.0001) {
+          setState(() {
+            _isSubmitting = false;
+            _submitError =
+                'Sum of both quantities (${q1Val + q2Val}) must equal the original quantity ($origVal).';
+          });
+          return;
+        }
+
+        final response = await _post(
+          '/api/friends/split-service',
+          body: {
+            'service_request_id': _selectedServiceRequestId,
+            'original_quantity': qtyText,
+            'selected_days': orderedSelectedDays,
+            'selected_dates': isoDates,
+            'shift_title': _selectedShift,
+            'service_date': isoDates.first,
+            'instructions': _notesController.text.trim(),
+            'allocations': [
+              {
+                'friend_user_id': _selectedFriendId,
+                'quantity': q1Text,
+                'delivery_address': _friendAddress.trim(),
+              },
+              {
+                'friend_user_id': _secondFriendId,
+                'quantity': q2Text,
+                'delivery_address': _secondFriendAddress.trim(),
+              },
+            ],
+          },
+        );
+        if (!mounted) return;
+        final success =
+            (response is Map) ? (response['success'] != false) : true;
+        if (!success) {
+          setState(() {
+            _isSubmitting = false;
+            _submitError =
+                (response['message'] ?? 'Failed to split service.').toString();
+          });
+          return;
+        }
+        Navigator.of(context).pop(true);
+        return;
+      }
+
       final response = await _post(
         '/api/friends/share-service',
         body: {
@@ -531,10 +664,93 @@ class _ResidentShareServiceDialogState
                   ),
                 ],
               ),
-              const SizedBox(height: 16),
+              const SizedBox(height: 12),
 
-              // A. Select Friend
-              _sectionHeader('A. Select Friend'),
+              // Share mode toggle: preserves existing Single Alternate flow by default
+              Container(
+                padding: const EdgeInsets.all(3),
+                decoration: BoxDecoration(
+                  color: const Color(0xFFE2E8F0),
+                  borderRadius: BorderRadius.circular(10),
+                ),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: InkWell(
+                        borderRadius: BorderRadius.circular(8),
+                        onTap: _isSubmitting
+                            ? null
+                            : () => setState(() {
+                                  _isSplitMode = false;
+                                  _submitError = null;
+                                }),
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(vertical: 8),
+                          decoration: BoxDecoration(
+                            color: !_isSplitMode ? Colors.white : Colors.transparent,
+                            borderRadius: BorderRadius.circular(8),
+                          ),
+                          child: const Text(
+                            'Single Alternate',
+                            textAlign: TextAlign.center,
+                            style: TextStyle(
+                              fontSize: 12.5,
+                              fontWeight: FontWeight.w700,
+                              color: Color(0xFF1A233A),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                    Expanded(
+                      child: InkWell(
+                        key: const Key('split_service_mode_tab'),
+                        borderRadius: BorderRadius.circular(8),
+                        onTap: _isSubmitting
+                            ? null
+                            : () {
+                                setState(() {
+                                  _isSplitMode = true;
+                                  _submitError = null;
+                                  if (_secondFriendId == null ||
+                                      _secondFriendId == _selectedFriendId) {
+                                    for (final f in _friendOptions) {
+                                      final id = _toInt(f['user_id']);
+                                      if (id != null &&
+                                          id != _selectedFriendId) {
+                                        _secondFriendId = id;
+                                        _loadSecondFriendAddress(id);
+                                        break;
+                                      }
+                                    }
+                                  }
+                                });
+                              },
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(vertical: 8),
+                          decoration: BoxDecoration(
+                            color: _isSplitMode ? Colors.white : Colors.transparent,
+                            borderRadius: BorderRadius.circular(8),
+                          ),
+                          child: const Text(
+                            'Split Service (2)',
+                            textAlign: TextAlign.center,
+                            style: TextStyle(
+                              fontSize: 12.5,
+                              fontWeight: FontWeight.w700,
+                              color: Color(0xFF00796B),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 14),
+
+              // A. Select Friend / Alternate 1
+              _sectionHeader(_isSplitMode ? 'A. Select Alternate 1' : 'A. Select Friend'),
               const SizedBox(height: 8),
               InputDecorator(
                 decoration: _inputDecoration(
@@ -544,7 +760,9 @@ class _ResidentShareServiceDialogState
                 child: DropdownButtonHideUnderline(
                   child: DropdownButton<int>(
                     key: const Key('resident_share_friend_dropdown'),
-                    value: _selectedFriendId,
+                    value: _friendOptions.where((f) => _toInt(f['user_id']) == _selectedFriendId).length == 1
+                        ? _selectedFriendId
+                        : null,
                     isExpanded: true,
                     isDense: true,
                     items: _friendOptions.map((friend) {
@@ -580,6 +798,72 @@ class _ResidentShareServiceDialogState
               _sectionHeader('B. Friend\'s Delivery Address'),
               const SizedBox(height: 8),
               _buildFriendAddressBox(),
+              if (_isSplitMode) ...[
+                const SizedBox(height: 14),
+                _sectionHeader('B2. Select Alternate 2'),
+                const SizedBox(height: 8),
+                InputDecorator(
+                  decoration: _inputDecoration(
+                    label: 'Alternate 2',
+                    icon: Icons.person_add_alt_1_outlined,
+                  ),
+                  child: DropdownButtonHideUnderline(
+                    child: DropdownButton<int>(
+                      key: const Key('split_alternate_2_dropdown'),
+                      value: _friendOptions.any((f) =>
+                              _toInt(f['user_id']) == _secondFriendId &&
+                              _secondFriendId != _selectedFriendId)
+                          ? _secondFriendId
+                          : null,
+                      hint: const Text('Select second Alternate'),
+                      isExpanded: true,
+                      isDense: true,
+                      items: _friendOptions
+                          .where((f) => _toInt(f['user_id']) != _selectedFriendId)
+                          .map((friend) {
+                        final id = _toInt(friend['user_id']);
+                        final name =
+                            (friend['user_name'] ?? 'Friend').toString().trim();
+                        return DropdownMenuItem<int>(
+                          value: id,
+                          child: Text(
+                            name,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(fontWeight: FontWeight.w600),
+                          ),
+                        );
+                      }).toList(),
+                      onChanged: _isSubmitting
+                          ? null
+                          : (newId) {
+                              if (newId == null) return;
+                              setState(() => _secondFriendId = newId);
+                              _loadSecondFriendAddress(newId);
+                            },
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 8),
+                if (_isLoadingSecondAddress)
+                  const Text(
+                    'Loading Alternate 2 address...',
+                    style: TextStyle(fontSize: 12, color: Color(0xFF64748B)),
+                  )
+                else if (_hasSecondSavedAddress)
+                  Text(
+                    'Address: $_secondFriendAddress',
+                    style: const TextStyle(
+                      fontSize: 12.5,
+                      color: Color(0xFF00695C),
+                      fontWeight: FontWeight.w600,
+                    ),
+                  )
+                else if (_secondAddressError != null)
+                  Text(
+                    _secondAddressError!,
+                    style: const TextStyle(fontSize: 12, color: Colors.red),
+                  ),
+              ],
               const SizedBox(height: 16),
 
               // C. Select Service
@@ -673,11 +957,15 @@ class _ResidentShareServiceDialogState
                   Expanded(
                     child: TextFormField(
                       controller: _quantityController,
-                      enabled: !_isSubmitting,
+                      enabled: !_isSubmitting && !_isSplitMode,
                       decoration: _inputDecoration(
-                        label: serviceUnit.isNotEmpty
-                            ? 'Quantity ($serviceUnit)'
-                            : 'Quantity',
+                        label: _isSplitMode
+                            ? (serviceUnit.isNotEmpty
+                                ? 'Original Quantity ($serviceUnit)'
+                                : 'Original Quantity')
+                            : (serviceUnit.isNotEmpty
+                                ? 'Quantity ($serviceUnit)'
+                                : 'Quantity'),
                         icon: Icons.inventory_2_outlined,
                       ),
                     ),
@@ -715,6 +1003,73 @@ class _ResidentShareServiceDialogState
                   ),
                 ],
               ),
+              if (_isSplitMode) ...[
+                const SizedBox(height: 12),
+                Row(
+                  children: [
+                    Expanded(
+                      child: TextFormField(
+                        key: const Key('split_qty_1_field'),
+                        controller: _splitQty1Controller,
+                        enabled: !_isSubmitting,
+                        keyboardType: const TextInputType.numberWithOptions(
+                          decimal: true,
+                        ),
+                        onChanged: (_) => setState(() => _submitError = null),
+                        decoration: _inputDecoration(
+                          label: serviceUnit.isNotEmpty
+                              ? 'Alt 1 Qty ($serviceUnit)'
+                              : 'Alt 1 Qty',
+                          icon: Icons.pie_chart_outline,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: TextFormField(
+                        key: const Key('split_qty_2_field'),
+                        controller: _splitQty2Controller,
+                        enabled: !_isSubmitting,
+                        keyboardType: const TextInputType.numberWithOptions(
+                          decimal: true,
+                        ),
+                        onChanged: (_) => setState(() => _submitError = null),
+                        decoration: _inputDecoration(
+                          label: serviceUnit.isNotEmpty
+                              ? 'Alt 2 Qty ($serviceUnit)'
+                              : 'Alt 2 Qty',
+                          icon: Icons.pie_chart_outline,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 6),
+                Builder(
+                  builder: (context) {
+                    final orig = _parsePositiveNum(_quantityController.text);
+                    final q1 = _parsePositiveNum(_splitQty1Controller.text) ?? 0;
+                    final q2 = _parsePositiveNum(_splitQty2Controller.text) ?? 0;
+                    final sum = q1 + q2;
+                    final valid = orig != null &&
+                        q1 > 0 &&
+                        q2 > 0 &&
+                        (sum - orig).abs() < 0.0001;
+                    return Text(
+                      orig == null
+                          ? 'Enter valid quantities for both Alternates.'
+                          : 'Allocated: $q1 + $q2 = $sum / $orig${serviceUnit.isNotEmpty ? ' $serviceUnit' : ''}',
+                      style: TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w600,
+                        color: valid
+                            ? const Color(0xFF00695C)
+                            : Colors.deepOrange.shade800,
+                      ),
+                    );
+                  },
+                ),
+              ],
               const SizedBox(height: 10),
               InkWell(
                 onTap: _isSubmitting ? null : () => _pickDate(addMode: false),
@@ -1099,7 +1454,9 @@ class _ResidentShareServiceDialogState
       ),
       child: DropdownButtonHideUnderline(
         child: DropdownButton<int>(
-          value: _selectedServiceRequestId,
+          value: _services.where((s) => _toInt(s['request_id']) == _selectedServiceRequestId).length == 1
+              ? _selectedServiceRequestId
+              : null,
           isExpanded: true,
           isDense: true,
           items: _services.map((s) {

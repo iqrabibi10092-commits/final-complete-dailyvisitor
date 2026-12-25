@@ -2,10 +2,12 @@ import 'package:flutter/material.dart';
 import 'package:frontend_application/screens/provider/provider_shift_settings.dart';
 
 import '../../models/provider_visit_model.dart';
+import '../../services/ad_feature_config.dart';
 import '../../services/api_service.dart';
 import '../../services/app_clock_service.dart';
 import '../../services/global.dart';
 import '../../services/provider_tracking_service.dart';
+import '../../services/provider_visit_grouper.dart';
 import '../../services/service_schedule_helper.dart';
 import 'provider_location.dart';
 import 'provider_myservice.dart';
@@ -13,8 +15,10 @@ import 'provider_notifications.dart';
 import 'provider_payment_calendar.dart';
 import 'provider_visits.dart';
 import 'provider_visit_card.dart';
+import 'provider_complaints_screen.dart';
 import 'provider_customers.dart';
 import 'provider_i_am_here.dart';
+import '../common/announcements_feed_screen.dart';
 import '../common/alternative_service_screen.dart';
 import '../common/profile_screen.dart';
 import '../login_screen.dart';
@@ -442,6 +446,31 @@ class _ProviderDashboardState extends State<ProviderDashboard> {
         ),
 
         actions: [
+          if (isAdsFeatureEnabled)
+            IconButton(
+              tooltip: 'Announcements',
+              onPressed: () {
+                Navigator.push(
+                  context,
+                  MaterialPageRoute(
+                    builder: (_) => const AnnouncementsFeedScreen(),
+                  ),
+                );
+              },
+              icon: const Icon(Icons.campaign_outlined, size: 24),
+            ),
+          IconButton(
+            tooltip: 'Complaints',
+            onPressed: () {
+              Navigator.push(
+                context,
+                MaterialPageRoute(
+                  builder: (_) => const ProviderComplaintsScreen(),
+                ),
+              );
+            },
+            icon: const Icon(Icons.report_problem_outlined, size: 25),
+          ),
           IconButton(
             tooltip: 'Notifications',
             onPressed: openNotifications,
@@ -614,23 +643,27 @@ class _ProviderDashboardState extends State<ProviderDashboard> {
               Row(
                 mainAxisAlignment: MainAxisAlignment.spaceBetween,
                 children: [
-                  Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      const Text(
-                        "Today's Schedule",
-                        style: TextStyle(fontSize: 21, fontWeight: FontWeight.bold),
-                      ),
-                      if (todayDateText.isNotEmpty)
-                        Text(
-                          todayWeekdayText.isNotEmpty ? "$todayWeekdayText, $todayDateText" : todayDateText,
-                          style: TextStyle(
-                            fontSize: 13,
-                            fontWeight: FontWeight.w600,
-                            color: Colors.blue.shade700,
-                          ),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        const Text(
+                          "Today's Schedule",
+                          style: TextStyle(fontSize: 21, fontWeight: FontWeight.bold),
+                          overflow: TextOverflow.ellipsis,
                         ),
-                    ],
+                        if (todayDateText.isNotEmpty)
+                          Text(
+                            todayWeekdayText.isNotEmpty ? "$todayWeekdayText, $todayDateText" : todayDateText,
+                            style: TextStyle(
+                              fontSize: 13,
+                              fontWeight: FontWeight.w600,
+                              color: Colors.blue.shade700,
+                            ),
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                      ],
+                    ),
                   ),
                   TextButton.icon(
                     onPressed: openVisits,
@@ -841,6 +874,14 @@ class _ProviderDashboardState extends State<ProviderDashboard> {
       'provider_user_id': providerId,
       'status': status,
       'reason': reason,
+      if (status == 'Completed' &&
+          visit.alternativeProduct?['status'] == 'Approved') ...{
+        'deliver_as_alternative': true,
+        'alternative_suggestion_id':
+            visit.alternativeProduct!['suggestion_id'],
+        'delivered_product_name':
+            visit.alternativeProduct!['alternative_product_name'],
+      },
     };
 
     setState(() => isLoadingVisits = true);
@@ -861,6 +902,7 @@ class _ProviderDashboardState extends State<ProviderDashboard> {
                   : visit.residentId,
               targetRequestId: visit.requestId,
               targetServiceName: visit.service,
+              targetDate: visit.date,
               autoStartSimulation: true,
             ),
           ),
@@ -1030,9 +1072,12 @@ class _ProviderDashboardState extends State<ProviderDashboard> {
                   child: CircularProgressIndicator(strokeWidth: 2),
                 ),
                 SizedBox(width: 12),
-                Text(
-                  "Loading today's schedule...",
-                  style: TextStyle(color: Colors.grey),
+                Flexible(
+                  child: Text(
+                    "Loading today's schedule...",
+                    style: TextStyle(color: Colors.grey),
+                    overflow: TextOverflow.ellipsis,
+                  ),
                 ),
               ],
             ),
@@ -1146,7 +1191,7 @@ class _ProviderDashboardState extends State<ProviderDashboard> {
         // 1. Morning Deliveries Section
         _buildDashboardShiftSection(
           title: "Morning Deliveries",
-          count: morningVisits.length,
+          count: ProviderVisitGrouper.countUniqueCustomers(morningVisits),
           icon: Icons.wb_sunny_rounded,
           iconColor: Colors.orange.shade700,
           backgroundColor: Colors.amber.shade50,
@@ -1165,7 +1210,7 @@ class _ProviderDashboardState extends State<ProviderDashboard> {
         // 2. Afternoon Deliveries Section
         _buildDashboardShiftSection(
           title: "Afternoon Deliveries",
-          count: afternoonVisits.length,
+          count: ProviderVisitGrouper.countUniqueCustomers(afternoonVisits),
           icon: Icons.wb_cloudy_rounded,
           iconColor: Colors.blue.shade700,
           backgroundColor: Colors.blue.shade50,
@@ -1184,7 +1229,7 @@ class _ProviderDashboardState extends State<ProviderDashboard> {
         // 3. Evening Deliveries Section
         _buildDashboardShiftSection(
           title: "Evening Deliveries",
-          count: eveningVisits.length,
+          count: ProviderVisitGrouper.countUniqueCustomers(eveningVisits),
           icon: Icons.nights_stay_rounded,
           iconColor: Colors.indigo.shade700,
           backgroundColor: Colors.indigo.shade50,
@@ -1213,6 +1258,12 @@ class _ProviderDashboardState extends State<ProviderDashboard> {
     required VoidCallback onToggle,
   }) {
     final customerWord = count == 1 ? "Customer" : "Customers";
+    final deliveryCount = visitsList.length;
+    final deliveryWord = deliveryCount == 1 ? "Delivery" : "Deliveries";
+    final headerText = deliveryCount > count
+        ? "$title — $count $customerWord · $deliveryCount $deliveryWord"
+        : "$title — $count $customerWord";
+    final groupedVisits = ProviderVisitGrouper.groupCompatibleVisits(visitsList);
 
     return Container(
       decoration: BoxDecoration(
@@ -1258,7 +1309,7 @@ class _ProviderDashboardState extends State<ProviderDashboard> {
                   const SizedBox(width: 10),
                   Expanded(
                     child: Text(
-                      "$title — $count $customerWord",
+                      headerText,
                       style: const TextStyle(
                         fontSize: 14.5,
                         fontWeight: FontWeight.bold,
@@ -1294,27 +1345,843 @@ class _ProviderDashboardState extends State<ProviderDashboard> {
                     )
                   : Column(
                       crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: visitsList.map((visit) {
+                      children: groupedVisits.map((group) {
+                        if (!group.isGrouped) {
+                          final visit = group.primaryVisit;
+                          return Padding(
+                            padding: const EdgeInsets.only(bottom: 8),
+                            child: ProviderVisitCard(
+                              visit: visit,
+                              canStart: _canStart(visit),
+                              cantStartReason: _cantStartReason(visit),
+                              onStartVisit: () => _updateVisit(visit, 'In Progress'),
+                              onStop: () => _stopVisit(visit),
+                              onResume: () => _updateVisit(visit, 'In Progress'),
+                              onUnable: () => _unableToVisit(visit),
+                              onArrived: () => _verifyArrival(visit),
+                              onComplete: () => _updateVisit(visit, 'Completed'),
+                              onTakeBack: () => _changeAlternativeAssignment(visit, available: true),
+                              onNeither: () => _changeAlternativeAssignment(visit, available: false),
+                              onArrangeAlternative: () => _openCoServiceProviderScreen(visit),
+                            ),
+                          );
+                        }
                         return Padding(
                           padding: const EdgeInsets.only(bottom: 8),
-                          child: ProviderVisitCard(
-                            visit: visit,
-                            canStart: _canStart(visit),
-                            cantStartReason: _cantStartReason(visit),
-                            onStartVisit: () => _updateVisit(visit, 'In Progress'),
-                            onStop: () => _stopVisit(visit),
-                            onResume: () => _updateVisit(visit, 'In Progress'),
-                            onUnable: () => _unableToVisit(visit),
-                            onArrived: () => _verifyArrival(visit),
-                            onComplete: () => _updateVisit(visit, 'Completed'),
-                            onTakeBack: () => _changeAlternativeAssignment(visit, available: true),
-                            onNeither: () => _changeAlternativeAssignment(visit, available: false),
-                            onArrangeAlternative: () => _openCoServiceProviderScreen(visit),
-                          ),
+                          child: _buildGroupedVisitCard(group),
                         );
                       }).toList(),
                     ),
             ),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _updateVisitGroup(
+    ProviderVisitGroup group,
+    String status, {
+    String? reason,
+  }) async {
+    final providerId = currentUser?.userId;
+    if (providerId == null) {
+      _showMessage('Your provider account could not be identified.');
+      return;
+    }
+    final targets = group.unfinishedVisits;
+    if (targets.isEmpty) return;
+
+    setState(() => isLoadingVisits = true);
+    try {
+      for (final visit in targets) {
+        await ApiService.post(
+          '/api/visits/requests/${visit.requestId}/dates/${visit.date}/status',
+          body: {
+            'provider_user_id': providerId,
+            'status': status,
+            'reason': reason,
+            if (status == 'Completed' &&
+                visit.alternativeProduct?['status'] == 'Approved') ...{
+              'deliver_as_alternative': true,
+              'alternative_suggestion_id':
+                  visit.alternativeProduct!['suggestion_id'],
+              'delivered_product_name':
+                  visit.alternativeProduct!['alternative_product_name'],
+            },
+          },
+        );
+      }
+      if (!mounted) return;
+      if (status == 'In Progress') {
+        final primary = targets.first;
+        ProviderTrackingService.instance.startTrackingForProvider(providerId);
+        await Navigator.push(
+          context,
+          MaterialPageRoute(
+            builder: (context) => ProviderIAmHereScreen(
+              targetResidentId: ProviderVisitGrouper.actualRecipientId(primary),
+              targetRequestId: primary.requestId,
+              targetServiceName:
+                  targets.map((t) => t.service).toSet().join(' + '),
+              targetDate: primary.date,
+              autoStartSimulation: true,
+            ),
+          ),
+        );
+        if (!mounted) return;
+      } else {
+        _showMessage(
+          status == 'Completed'
+              ? 'All ${targets.length} deliveries marked completed — awaiting resident confirmation.'
+              : 'Updated ${targets.length} deliveries to $status.',
+        );
+      }
+      await loadTodayVisits();
+    } catch (error) {
+      if (!mounted) return;
+      setState(() => isLoadingVisits = false);
+      _showMessage('Failed to update grouped visit: $error');
+    }
+  }
+
+  Future<void> _verifyGroupArrival(ProviderVisitGroup group) async {
+    final providerId = currentUser?.userId;
+    if (providerId == null) return;
+    final targets = group.unfinishedVisits;
+    if (targets.isEmpty) return;
+
+    setState(() => isLoadingVisits = true);
+    try {
+      for (final visit in targets) {
+        await ApiService.post(
+          '/api/visits/requests/${visit.requestId}/dates/${visit.date}/arrive',
+          body: {'provider_user_id': providerId},
+        );
+      }
+      if (!mounted) return;
+      _showMessage('Arrival marked for ${targets.length} deliveries.');
+      await loadTodayVisits();
+    } catch (error) {
+      if (!mounted) return;
+      setState(() => isLoadingVisits = false);
+      _showMessage('Failed to mark arrival: $error');
+    }
+  }
+
+  Widget _buildGroupedVisitCard(ProviderVisitGroup group) {
+    final unfinished = group.unfinishedVisits;
+    final primary = unfinished.isNotEmpty ? unfinished.first : group.primaryVisit;
+    final canStartGroup = unfinished.isNotEmpty && _canStart(primary);
+
+    return Container(
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: Colors.blue.shade200, width: 1.2),
+        boxShadow: [
+          BoxShadow(
+            color: Colors.black.withValues(alpha: 0.03),
+            blurRadius: 5,
+            offset: const Offset(0, 2),
+          ),
+        ],
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              ProfileAvatar(
+                imageUrl: primary.residentImage,
+                name: group.displayName,
+                radius: 20,
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      group.displayName,
+                      style: const TextStyle(
+                        fontSize: 15,
+                        fontWeight: FontWeight.bold,
+                        color: Color(0xFF0F172A),
+                      ),
+                    ),
+                    Text(
+                      group.addressLabel,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(fontSize: 12, color: Colors.grey.shade700),
+                    ),
+                  ],
+                ),
+              ),
+              Builder(
+                builder: (context) {
+                  final allStatuses =
+                      group.visits.map((v) => v.status).toSet();
+                  final hasSingleStatus = allStatuses.length == 1;
+                  final commonStatus =
+                      hasSingleStatus ? allStatuses.first : null;
+                  final statusColor = commonStatus == 'Completed'
+                      ? Colors.green.shade700
+                      : commonStatus == 'In Progress'
+                          ? Colors.indigo.shade700
+                          : commonStatus == 'Arrived'
+                              ? Colors.deepPurple.shade700
+                              : commonStatus == 'Stopped'
+                                  ? Colors.orange.shade800
+                                  : Colors.blueGrey.shade700;
+                  return Column(
+                    crossAxisAlignment: CrossAxisAlignment.end,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 8,
+                          vertical: 3,
+                        ),
+                        decoration: BoxDecoration(
+                          color: Colors.blue.shade50,
+                          borderRadius: BorderRadius.circular(8),
+                          border: Border.all(color: Colors.blue.shade200),
+                        ),
+                        child: Text(
+                          '${group.visits.length} Deliveries',
+                          style: TextStyle(
+                            fontSize: 11,
+                            fontWeight: FontWeight.bold,
+                            color: Colors.blue.shade800,
+                          ),
+                        ),
+                      ),
+                      if (commonStatus != null) ...[
+                        const SizedBox(height: 4),
+                        Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 8,
+                            vertical: 2,
+                          ),
+                          decoration: BoxDecoration(
+                            color: statusColor.withValues(alpha: 0.1),
+                            borderRadius: BorderRadius.circular(6),
+                            border: Border.all(
+                              color: statusColor.withValues(alpha: 0.3),
+                            ),
+                          ),
+                          child: Text(
+                            commonStatus,
+                            style: TextStyle(
+                              fontSize: 10.5,
+                              fontWeight: FontWeight.bold,
+                              color: statusColor,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ],
+                  );
+                },
+              ),
+            ],
+          ),
+          const Divider(height: 18),
+          Builder(
+            builder: (context) {
+              final distinctTimes = group.visits
+                  .map(ProviderVisitCard.formatDeliveryTime)
+                  .where((t) => t.isNotEmpty)
+                  .toSet();
+              final sharedTimeLabel =
+                  distinctTimes.length == 1 ? distinctTimes.first : null;
+              final hasDistance = primary.distanceKm != null ||
+                  (primary.distanceDisplay != null &&
+                      primary.distanceDisplay != 'Location unconfigured' &&
+                      primary.distanceDisplay !=
+                          'Delivery address not configured by resident');
+              final distanceText =
+                  primary.distanceDisplay ?? '${primary.distanceKm} km';
+              final rank = primary.priorityRank;
+
+              return Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  // Regular & Extra delivery lines (quantities separate)
+                  for (final v in group.visits)
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 6),
+                      child: Row(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 6,
+                              vertical: 2,
+                            ),
+                            decoration: BoxDecoration(
+                              color: v.isExtra
+                                  ? Colors.orange.shade50
+                                  : Colors.blue.shade50,
+                              borderRadius: BorderRadius.circular(5),
+                              border: Border.all(
+                                color: v.isExtra
+                                    ? Colors.orange.shade200
+                                    : Colors.blue.shade200,
+                              ),
+                            ),
+                            child: Text(
+                              v.isExtra ? 'Extra' : 'Regular',
+                              style: TextStyle(
+                                fontSize: 10.5,
+                                fontWeight: FontWeight.bold,
+                                color: v.isExtra
+                                    ? Colors.deepOrange.shade800
+                                    : Colors.blue.shade800,
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Text(
+                              sharedTimeLabel != null
+                                  ? '${v.service}${v.quantity.isNotEmpty ? ' • Qty: ${v.quantity}' : ''}'
+                                  : '${v.service}${v.quantity.isNotEmpty ? ' • Qty: ${v.quantity}' : ''}${ProviderVisitCard.formatDeliveryTime(v).isNotEmpty ? ' • ${ProviderVisitCard.formatDeliveryTime(v)}' : ''}',
+                              style: const TextStyle(
+                                fontSize: 12.5,
+                                color: Color(0xFF1E293B),
+                              ),
+                            ),
+                          ),
+                          if (group.visits.map((x) => x.status).toSet().length >
+                              1) ...[
+                            const SizedBox(width: 6),
+                            Text(
+                              v.status,
+                              style: TextStyle(
+                                fontSize: 11,
+                                fontWeight: FontWeight.w600,
+                                color: v.isCompleted
+                                    ? Colors.green.shade700
+                                    : Colors.blueGrey.shade700,
+                              ),
+                            ),
+                          ],
+                        ],
+                      ),
+                    ),
+
+                  const SizedBox(height: 2),
+
+                  // Date & consistent Delivery Time row (matches ProviderVisitCard)
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 4,
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    children: [
+                      if (primary.date.trim().isNotEmpty)
+                        Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(
+                              Icons.calendar_today_rounded,
+                              size: 12,
+                              color: Colors.blue.shade700,
+                            ),
+                            const SizedBox(width: 4),
+                            Text(
+                              primary.date,
+                              style: const TextStyle(
+                                fontSize: 12,
+                                fontWeight: FontWeight.w500,
+                                color: Color(0xFF1E293B),
+                              ),
+                            ),
+                          ],
+                        ),
+                      if (sharedTimeLabel != null)
+                        Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(
+                              Icons.access_time_rounded,
+                              size: 12,
+                              color: Colors.blue.shade700,
+                            ),
+                            const SizedBox(width: 4),
+                            Flexible(
+                              child: Text(
+                                sharedTimeLabel,
+                                style: const TextStyle(
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.bold,
+                                  color: Color(0xFF1E293B),
+                                ),
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                            ),
+                          ],
+                        ),
+                    ],
+                  ),
+
+                  const SizedBox(height: 5),
+
+                  // Distance & visit sequence badges (only when available)
+                  if (hasDistance || rank != null)
+                    Wrap(
+                      spacing: 6,
+                      runSpacing: 4,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      children: [
+                        if (rank != null)
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 5,
+                              vertical: 1.5,
+                            ),
+                            decoration: BoxDecoration(
+                              color: rank == 1
+                                  ? Colors.amber.shade100
+                                  : Colors.grey.shade100,
+                              borderRadius: BorderRadius.circular(4),
+                              border: Border.all(
+                                color: rank == 1
+                                    ? Colors.amber.shade600
+                                    : Colors.grey.shade300,
+                                width: 0.8,
+                              ),
+                            ),
+                            child: Text(
+                              rank == 1 ? '#1 Next' : '#$rank',
+                              style: TextStyle(
+                                fontSize: 10.5,
+                                fontWeight: FontWeight.bold,
+                                color: rank == 1
+                                    ? Colors.amber.shade900
+                                    : Colors.grey.shade800,
+                              ),
+                            ),
+                          ),
+                        if (hasDistance)
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 5,
+                              vertical: 1.5,
+                            ),
+                            decoration: BoxDecoration(
+                              color: Colors.green.shade50,
+                              borderRadius: BorderRadius.circular(4),
+                              border: Border.all(
+                                color: Colors.green.shade200,
+                                width: 0.8,
+                              ),
+                            ),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Icon(
+                                  Icons.near_me_rounded,
+                                  size: 10,
+                                  color: Colors.green.shade700,
+                                ),
+                                const SizedBox(width: 2),
+                                Text(
+                                  distanceText,
+                                  style: TextStyle(
+                                    fontSize: 10.5,
+                                    fontWeight: FontWeight.bold,
+                                    color: Colors.green.shade800,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                      ],
+                    ),
+                ],
+              );
+            },
+          ),
+          if (unfinished.any((v) =>
+              v.residentMessage != null && v.residentMessage!.trim().isNotEmpty)) ...[
+            const SizedBox(height: 6),
+            for (final v in unfinished)
+              if (v.residentMessage != null &&
+                  v.residentMessage!.trim().isNotEmpty)
+                Container(
+                  width: double.infinity,
+                  margin: const EdgeInsets.only(bottom: 4),
+                  padding: const EdgeInsets.all(8),
+                  decoration: BoxDecoration(
+                    color: Colors.blue.shade50,
+                    borderRadius: BorderRadius.circular(8),
+                    border: Border.all(color: Colors.blue.shade200),
+                  ),
+                  child: Text(
+                    'Resident (${v.isExtra ? 'Extra' : 'Regular'}): ${v.residentMessage!.trim()}',
+                    style: TextStyle(fontSize: 12, color: Colors.blue.shade900),
+                  ),
+                ),
+          ],
+          if (!group.allCompleted) ...[
+            const SizedBox(height: 8),
+            Builder(
+              builder: (context) {
+                final distinctStatuses =
+                    unfinished.map((v) => v.status).toSet();
+                // Mixed statuses inside one customer card: never silently force
+                // both into one state — let provider manage each individually.
+                if (distinctStatuses.length > 1) {
+                  return Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 10,
+                          vertical: 7,
+                        ),
+                        margin: const EdgeInsets.only(bottom: 8),
+                        decoration: BoxDecoration(
+                          color: Colors.amber.shade50,
+                          borderRadius: BorderRadius.circular(8),
+                          border: Border.all(color: Colors.amber.shade300),
+                        ),
+                        child: Text(
+                          'Deliveries have different statuses — manage individually below.',
+                          style: TextStyle(
+                            fontSize: 11.5,
+                            fontWeight: FontWeight.w600,
+                            color: Colors.amber.shade900,
+                          ),
+                        ),
+                      ),
+                      for (final v in unfinished)
+                        Padding(
+                          padding: const EdgeInsets.only(bottom: 6),
+                          child: ProviderVisitCard(
+                            visit: v,
+                            canStart: _canStart(v),
+                            cantStartReason: _cantStartReason(v),
+                            onStartVisit: () => _updateVisit(v, 'In Progress'),
+                            onStop: () => _stopVisit(v),
+                            onResume: () => _updateVisit(v, 'In Progress'),
+                            onUnable: () => _unableToVisit(v),
+                            onArrived: () => _verifyArrival(v),
+                            onComplete: () => _updateVisit(v, 'Completed'),
+                            onTakeBack: () => _changeAlternativeAssignment(
+                              v,
+                              available: true,
+                            ),
+                            onNeither: () => _changeAlternativeAssignment(
+                              v,
+                              available: false,
+                            ),
+                            onArrangeAlternative: () =>
+                                _openCoServiceProviderScreen(v),
+                          ),
+                        ),
+                    ],
+                  );
+                }
+
+                final sharedStatus = distinctStatuses.first;
+                Future<void> handleGroupUnable() async {
+                  final reason = await TextInputDialog.show(
+                    context: context,
+                    title: 'Unable to Visit',
+                    labelText: "Why can't you provide the service?",
+                    hintText: 'Example: Bike problem / Emergency',
+                    confirmText: 'Confirm',
+                    confirmColor: Colors.red,
+                    maxLines: 4,
+                  );
+                  if (reason == null || reason.isEmpty) return;
+                  await _updateVisitGroup(group, 'Unable', reason: reason);
+                }
+
+                Future<void> handleGroupStop() async {
+                  final reason = await TextInputDialog.show(
+                    context: context,
+                    title: 'Stop Delivery Temporarily',
+                    labelText: 'Why is the delivery stopped?',
+                    hintText: 'Example: Bike puncture / Traffic / 30 min delay',
+                    confirmText: 'Stop Delivery',
+                    confirmColor: Colors.orange,
+                    maxLines: 3,
+                  );
+                  if (reason == null || reason.isEmpty) return;
+                  await ProviderTrackingService.instance
+                      .stopTracking(keepSession: true);
+                  await _updateVisitGroup(group, 'Stopped', reason: reason);
+                }
+
+                if (sharedStatus == 'Arrived') {
+                  return Row(
+                    children: [
+                      Expanded(
+                        flex: 3,
+                        child: ElevatedButton.icon(
+                          onPressed: isLoadingVisits
+                              ? null
+                              : () => _updateVisitGroup(group, 'Completed'),
+                          icon: const Icon(Icons.check_circle_outline, size: 16),
+                          style: ElevatedButton.styleFrom(
+                            backgroundColor: Colors.green,
+                            foregroundColor: Colors.white,
+                            minimumSize: const Size.fromHeight(36),
+                            padding: const EdgeInsets.symmetric(horizontal: 6),
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(8),
+                            ),
+                          ),
+                          label: const Text(
+                            'Complete Delivery',
+                            style: TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.bold,
+                            ),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        flex: 2,
+                        child: ElevatedButton(
+                          onPressed: isLoadingVisits ? null : handleGroupUnable,
+                          style: ElevatedButton.styleFrom(
+                            backgroundColor: Colors.red,
+                            foregroundColor: Colors.white,
+                            minimumSize: const Size.fromHeight(36),
+                            padding: EdgeInsets.zero,
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(8),
+                            ),
+                          ),
+                          child: const Text(
+                            'Unable',
+                            style: TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.bold,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ],
+                  );
+                }
+
+                if (sharedStatus == 'In Progress') {
+                  return Row(
+                    children: [
+                      Expanded(
+                        flex: 3,
+                        child: ElevatedButton.icon(
+                          onPressed: isLoadingVisits
+                              ? null
+                              : () => _verifyGroupArrival(group),
+                          icon: const Icon(Icons.near_me, size: 15),
+                          style: ElevatedButton.styleFrom(
+                            backgroundColor: Colors.indigo,
+                            foregroundColor: Colors.white,
+                            minimumSize: const Size.fromHeight(36),
+                            padding: const EdgeInsets.symmetric(horizontal: 6),
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(8),
+                            ),
+                          ),
+                          label: const Text(
+                            'I Am Arrived',
+                            style: TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.bold,
+                            ),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 6),
+                      Expanded(
+                        flex: 2,
+                        child: ElevatedButton.icon(
+                          onPressed: isLoadingVisits ? null : handleGroupStop,
+                          icon: const Icon(
+                            Icons.pause_circle_outline,
+                            size: 15,
+                          ),
+                          style: ElevatedButton.styleFrom(
+                            backgroundColor: Colors.orange.shade700,
+                            foregroundColor: Colors.white,
+                            minimumSize: const Size.fromHeight(36),
+                            padding: const EdgeInsets.symmetric(horizontal: 4),
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(8),
+                            ),
+                          ),
+                          label: const Text(
+                            'Stop',
+                            style: TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.bold,
+                            ),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 6),
+                      Expanded(
+                        flex: 2,
+                        child: ElevatedButton(
+                          onPressed: isLoadingVisits ? null : handleGroupUnable,
+                          style: ElevatedButton.styleFrom(
+                            backgroundColor: Colors.red,
+                            foregroundColor: Colors.white,
+                            minimumSize: const Size.fromHeight(36),
+                            padding: EdgeInsets.zero,
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(8),
+                            ),
+                          ),
+                          child: const Text(
+                            'Unable',
+                            style: TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.bold,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ],
+                  );
+                }
+
+                if (sharedStatus == 'Stopped') {
+                  return Row(
+                    children: [
+                      Expanded(
+                        flex: 3,
+                        child: ElevatedButton.icon(
+                          onPressed: isLoadingVisits
+                              ? null
+                              : () => _updateVisitGroup(group, 'In Progress'),
+                          icon: const Icon(Icons.play_arrow_rounded, size: 17),
+                          style: ElevatedButton.styleFrom(
+                            backgroundColor: Colors.blue.shade700,
+                            foregroundColor: Colors.white,
+                            minimumSize: const Size.fromHeight(36),
+                            padding: const EdgeInsets.symmetric(horizontal: 6),
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(8),
+                            ),
+                          ),
+                          label: const Text(
+                            'Resume Delivery',
+                            style: TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.bold,
+                            ),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        flex: 2,
+                        child: ElevatedButton(
+                          onPressed: isLoadingVisits ? null : handleGroupUnable,
+                          style: ElevatedButton.styleFrom(
+                            backgroundColor: Colors.red,
+                            foregroundColor: Colors.white,
+                            minimumSize: const Size.fromHeight(36),
+                            padding: EdgeInsets.zero,
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(8),
+                            ),
+                          ),
+                          child: const Text(
+                            'Unable',
+                            style: TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.bold,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ],
+                  );
+                }
+
+                // Default: Pending
+                final cantReason = _cantStartReason(primary);
+                return Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Row(
+                      children: [
+                        Expanded(
+                          child: ElevatedButton(
+                            onPressed: (isLoadingVisits || !canStartGroup)
+                                ? null
+                                : () => _updateVisitGroup(group, 'In Progress'),
+                            style: ElevatedButton.styleFrom(
+                              backgroundColor: Colors.blue,
+                              foregroundColor: Colors.white,
+                              minimumSize: const Size.fromHeight(36),
+                              padding: EdgeInsets.zero,
+                              shape: RoundedRectangleBorder(
+                                borderRadius: BorderRadius.circular(8),
+                              ),
+                            ),
+                            child: const Text(
+                              'Start Visit',
+                              style: TextStyle(
+                                fontSize: 13,
+                                fontWeight: FontWeight.bold,
+                              ),
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: OutlinedButton(
+                            onPressed:
+                                isLoadingVisits ? null : handleGroupUnable,
+                            style: OutlinedButton.styleFrom(
+                              foregroundColor: Colors.red,
+                              side: BorderSide(color: Colors.red.shade300),
+                              minimumSize: const Size.fromHeight(36),
+                              padding: EdgeInsets.zero,
+                              shape: RoundedRectangleBorder(
+                                borderRadius: BorderRadius.circular(8),
+                              ),
+                            ),
+                            child: const Text(
+                              'Unable',
+                              style: TextStyle(
+                                fontSize: 13,
+                                fontWeight: FontWeight.bold,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                    if (!canStartGroup && cantReason != null) ...[
+                      const SizedBox(height: 3),
+                      Text(
+                        cantReason,
+                        style: TextStyle(
+                          fontSize: 10.5,
+                          color: Colors.grey.shade600,
+                          fontStyle: FontStyle.italic,
+                        ),
+                        textAlign: TextAlign.center,
+                      ),
+                    ],
+                  ],
+                );
+              },
+            ),
+          ],
         ],
       ),
     );

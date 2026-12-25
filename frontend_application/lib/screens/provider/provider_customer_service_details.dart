@@ -180,8 +180,12 @@ class _ProviderCustomerServiceDetailsScreenState
       title: 'Request Unsubscribe',
       description:
           'Ending "${widget.service.displayService}" for ${widget.customer.residentName} will pause future deliveries for this service only until approved by the resident.',
-      labelText: 'Termination Reason',
-      hintText: 'e.g., Route discontinued / Schedule change',
+      labelText: 'Termination Reason (private)',
+      hintText: 'e.g., Service no longer available / Schedule change',
+      secondaryLabelText:
+          'Written feedback about ${widget.customer.residentName} (optional)',
+      secondaryHintText:
+          'e.g., Resident was cooperative and communication was good',
       confirmText: 'Submit Request',
       confirmColor: Colors.red.shade600,
       maxLines: 3,
@@ -193,6 +197,7 @@ class _ProviderCustomerServiceDetailsScreenState
     );
     final reason = resultMap?['reason'];
     final comment = resultMap?['comment'];
+    final isPublic = resultMap?['is_public'] != '0';
     if (reason == null || reason.isEmpty || !mounted) return;
 
     final userId = currentUser?.userId;
@@ -212,6 +217,7 @@ class _ProviderCustomerServiceDetailsScreenState
           'user_id': userId,
           'reason': reason,
           'comment': ?comment,
+          'is_public': isPublic,
         },
         headers: {'x-user-id': '$userId'},
       );

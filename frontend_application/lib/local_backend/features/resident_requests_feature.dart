@@ -7,6 +7,7 @@ import '../db_manager.dart';
 import '../helpers/app_helpers.dart';
 import '../helpers/date_and_sharing_helpers.dart';
 import '../helpers/schedule_helpers.dart';
+import 'price_revisions_feature.dart';
 
 class ResidentRequestsHandler {
   static Map<String, dynamic> _validateAndFormatSchedule({
@@ -191,12 +192,13 @@ class ResidentRequestsHandler {
       });
     }
 
+    Map<String, dynamic>? parentParsedSchedule;
     if (isExtra && parentReqId != null) {
       final parentRes = db.select(
         '''
         SELECT
           sr.request_id, sr.resident_id, sr.provider_id, sr.sub_service_id,
-          sr.service_price, sr.price_unit, sr.status,
+          sr.service_price, sr.price_unit, sr.status, sr.selected_days,
           sp.provider_id AS sp_provider_id, sp.user_id AS sp_user_id
         FROM ServiceRequests sr
         LEFT JOIN ServiceProviders sp ON (sr.provider_id = sp.provider_id OR sr.provider_id = sp.user_id)
@@ -224,6 +226,8 @@ class ResidentRequestsHandler {
       if (subId == null || subId <= 0) {
         subId = parentSr['sub_service_id'] as int?;
       }
+      parentParsedSchedule =
+          JsonScheduleHelper.parseSelectedDaysSafe(parentSr['selected_days']);
     }
 
     if (provId == null || provId <= 0) {
@@ -439,13 +443,21 @@ class ResidentRequestsHandler {
     if (isExtra) {
       normalizedExtraDates =
           ExtraDatesHelper.normalizeExtraDates(body['selected_dates'], 'Pending');
+      final inheritedStart =
+          (requestedWindow?.startTime?.trim().isNotEmpty == true)
+              ? requestedWindow!.startTime
+              : parentParsedSchedule?['availability_start_time']?.toString();
+      final inheritedEnd =
+          (requestedWindow?.endTime?.trim().isNotEmpty == true)
+              ? requestedWindow!.endTime
+              : parentParsedSchedule?['availability_end_time']?.toString();
       selectedDaysJson = jsonEncode({
         'request_kind': 'Extra',
         'service_type': serviceType,
         'repeat_type': repeatType,
         'days': formattedDays,
-        'availability_start_time': requestedWindow?.startTime,
-        'availability_end_time': requestedWindow?.endTime,
+        'availability_start_time': inheritedStart,
+        'availability_end_time': inheritedEnd,
         'extra_details': (body['extra_details'] ?? '').toString().trim(),
         'parent_request_id': parentReqId,
         'selected_dates': normalizedExtraDates,
@@ -473,8 +485,20 @@ class ResidentRequestsHandler {
       });
     }
 
-    final parsedPrice = body['price'] != null
-        ? (double.tryParse(body['price'].toString()) ?? 0.0)
+    // Ensure any due price revisions are active before capturing the
+    // authoritative Provider-Service price on the new subscription.
+    PriceRevisionsHandler.applyDuePriceRevisions(db);
+    final freshProvPriceRow = db.select(
+      'SELECT unit_price FROM ServiceProviders WHERE provider_id = ? LIMIT 1;',
+      [provId],
+    );
+    final authoritativeUnitPrice = freshProvPriceRow.isNotEmpty
+        ? ((freshProvPriceRow.first['unit_price'] as num?)?.toDouble() ?? 0.0)
+        : ((providerData['unit_price'] as num?)?.toDouble() ?? 0.0);
+    // Backend is the authority for service pricing; never trust client-formatted
+    // price strings (e.g. "Rs. 1500").
+    final parsedPrice = authoritativeUnitPrice > 0
+        ? authoritativeUnitPrice
         : ((providerData['unit_price'] as num?)?.toDouble() ?? 0.0);
     final finalPriceUnit = (subservice['unit'] ?? 'unit').toString();
     final nowIso = AppClockHelper.getAppNowIso(db);
